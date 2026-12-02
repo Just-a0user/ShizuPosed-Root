@@ -216,7 +216,10 @@ public class ProcessMonitor {
                 ProcInfo info = e.getValue();
 
                 if (isSystemProcess(info.packageName)) continue;
-                if (info.uid < 10000) continue;
+                // Allow uid=1000 (system) processes through when root injection
+                // is enabled — these are the targets RKP/Zygisk can't reach.
+                boolean rootInjectEnabled = RuntimePrefs.isRootInjectionEnabled(context);
+                if (info.uid < 10000 && !(info.uid == 1000 && rootInjectEnabled)) continue;
                 if (pid == android.os.Process.myPid()) continue;
 
                 if (hookedProcesses.containsKey(pid)) continue;
@@ -249,8 +252,14 @@ public class ProcessMonitor {
                         List<ModuleInfo> modules =
                             ModuleLoader.getInstance(context).getEnabledModules();
                         if (!modules.isEmpty()) {
-                            injectionService.injectProcess(
-                                info.packageName, pid, info.uid, modules);
+                            if (info.uid == 1000 && RuntimePrefs.isRootInjectionEnabled(context)) {
+                                // system-UID process — route through ptrace root injector
+                                injectionService.injectProcessViaRoot(
+                                    info.packageName, pid, info.uid, modules);
+                            } else {
+                                injectionService.injectProcess(
+                                    info.packageName, pid, info.uid, modules);
+                            }
                         }
                     } catch (Throwable t) {
                         logger.w("injectProcess failed for "

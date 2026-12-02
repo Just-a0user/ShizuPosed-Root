@@ -38,8 +38,9 @@ public final class RuntimePrefs {
 
     private static final String PREFS = "runtime";
 
-    private static final String KEY_SCAN_INTERVAL_MS = "scan_interval_ms";
-    private static final String KEY_HOOK_DELAY_MS    = "hook_delay_ms";
+    private static final String KEY_SCAN_INTERVAL_MS      = "scan_interval_ms";
+    private static final String KEY_HOOK_DELAY_MS          = "hook_delay_ms";
+    private static final String KEY_ROOT_INJECTION_ENABLED = "root_injection_enabled";
 
     /** 5 seconds. Matches the previous hardcoded default. */
     public static final int DEFAULT_SCAN_INTERVAL_MS = 5000;
@@ -84,5 +85,18 @@ public final class RuntimePrefs {
         if (v < MIN_HOOK_DELAY_MS) v = MIN_HOOK_DELAY_MS;
         if (v > MAX_HOOK_DELAY_MS) v = MAX_HOOK_DELAY_MS;
         prefs(c).edit().putInt(KEY_HOOK_DELAY_MS, v).apply();
+    }
+
+    // ── Root injection toggle ──────────────────────────────────────
+    // When enabled, ProcessMonitor will route uid=1000 (system) processes
+    // through RootInjector instead of the normal Shizuku injection path.
+    // Requires CAP_SYS_PTRACE (session-only KernelSU root).
+
+    public static boolean isRootInjectionEnabled(Context c) {
+        return prefs(c).getBoolean(KEY_ROOT_INJECTION_ENABLED, false);
+    }
+
+    public static void setRootInjectionEnabled(Context c, boolean v) {
+        prefs(c).edit().putBoolean(KEY_ROOT_INJECTION_ENABLED, v).apply();
     }
 }

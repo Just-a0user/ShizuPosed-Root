@@ -87,7 +87,7 @@ import java.util.concurrent.Executors;
  */
 public class SettingsFragment extends Fragment {
 
-    private MaterialSwitch swAutoStart, swDebugMode, swLogToFile, swSyskuEnabled;
+    private MaterialSwitch swAutoStart, swDebugMode, swLogToFile, swSyskuEnabled, swRootInjection;
     private Slider sliderScanInterval, sliderHookDelay;
     private TextView tvScanIntervalValue, tvHookDelayValue;
     private TextView tvSyskuStatus, tvSyskuHint;
@@ -136,6 +136,21 @@ public class SettingsFragment extends Fragment {
             if (logger != null) logger.setLogToFile(isChecked);
             if (isAdded()) Toast.makeText(requireContext(),
                 isChecked ? "Logging to file enabled" : "Logging to file disabled",
+                Toast.LENGTH_SHORT).show();
+        };
+
+    private final CompoundButton.OnCheckedChangeListener rootInjectionListener =
+        (buttonView, isChecked) -> {
+            if (!isAdded()) return;
+            RuntimePrefs.setRootInjectionEnabled(requireContext(), isChecked);
+            if (logger != null) {
+                logger.i("Root injection " + (isChecked ? "enabled" : "disabled")
+                    + " by user");
+            }
+            Toast.makeText(requireContext(),
+                isChecked
+                    ? "Root injection enabled — uid=1000 processes will be injected via ptrace"
+                    : "Root injection disabled",
                 Toast.LENGTH_SHORT).show();
         };
 
@@ -203,7 +218,8 @@ public class SettingsFragment extends Fragment {
         swAutoStart = null;
         swDebugMode = null;
         swLogToFile = null;
-        swSyskuEnabled = null;
+        swSyskuEnabled   = null;
+        swRootInjection  = null;
         sliderScanInterval = null;
         sliderHookDelay = null;
         tvScanIntervalValue = null;
@@ -229,7 +245,8 @@ public class SettingsFragment extends Fragment {
         swAutoStart = view.findViewById(R.id.swAutoStart);
         swDebugMode = view.findViewById(R.id.swDebugMode);
         swLogToFile = view.findViewById(R.id.swLogToFile);
-        swSyskuEnabled = view.findViewById(R.id.swSyskuEnabled);
+        swSyskuEnabled    = view.findViewById(R.id.swSyskuEnabled);
+        swRootInjection   = view.findViewById(R.id.swRootInjection);
         sliderScanInterval = view.findViewById(R.id.sliderScanInterval);
         sliderHookDelay = view.findViewById(R.id.sliderHookDelay);
         tvScanIntervalValue = view.findViewById(R.id.tvScanIntervalValue);
@@ -288,6 +305,9 @@ public class SettingsFragment extends Fragment {
         }
         if (swSyskuEnabled != null) {
             swSyskuEnabled.setOnCheckedChangeListener(syskuToggleListener);
+        }
+        if (swRootInjection != null) {
+            swRootInjection.setOnCheckedChangeListener(rootInjectionListener);
         }
 
         if (sliderScanInterval != null) {
@@ -571,6 +591,13 @@ public class SettingsFragment extends Fragment {
         }
         if (swLogToFile != null) {
             swLogToFile.setChecked(prefs.getBoolean("log_to_file", true));
+        }
+
+        if (swRootInjection != null) {
+            swRootInjection.setOnCheckedChangeListener(null);
+            swRootInjection.setChecked(
+                RuntimePrefs.isRootInjectionEnabled(requireContext()));
+            swRootInjection.setOnCheckedChangeListener(rootInjectionListener);
         }
 
         if (sliderScanInterval != null) {

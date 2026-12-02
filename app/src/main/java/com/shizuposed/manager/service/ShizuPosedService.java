@@ -33,6 +33,7 @@ import com.shizuposed.manager.utils.ShellUtils;
 import com.shizuposed.manager.stealth.SmartForegroundController;
 import com.shizuposed.manager.stealth.XStealthPrefs;
 import com.shizuposed.manager.runtime.SyskuController;
+import com.shizuposed.manager.core.RootInjector;
 
 import java.io.BufferedReader;
 import java.io.File;
@@ -2722,6 +2723,105 @@ public class ShizuPosedService extends Service {
         } finally {
             inFlightLaunches.remove(packageName);
         }
+    }
+
+    /**
+     * injectProcessViaRoot
+     *
+     * Root ptrace injection path for uid=1000 (system-UID) processes.
+     * Called by ProcessMonitor when RuntimePrefs.isRootInjectionEnabled()
+     * is true and the target process has uid==1000.
+     *
+     * Flow:
+     *   1. Filter modules scoped to this package.
+     *   2. ensurePayloadReady() — stages dex + native libs into shell base dir.
+     *   3. Stage root_inject binary via RootInjector.
+     *   4. Call RootInjector.inject(pid, soPath, "xposed_init") on the
+     *      launchExecutor background thread.
+     *   5. Log the result. Exit code 2 → SELinux blocked the cross-domain dlopen.
+     *
+     * SELinux note: if exit code 2 is returned, the u:r:shell:s0 → system_app
+     * domain dlopen is blocked. This is a device-side policy issue; it must
+     * be tested live before assuming success.
+     *
+     * Knox constraint: no /system writes, no boot.img changes. This path
+     * is data-only and session-only — safe.
+     */
+    public void injectProcessViaRoot(String packageName, int pid, int uid,
+                                     List<ModuleInfo> modules) {
+        if (packageName == null || packageName.isEmpty()) return;
+        if (modules == null || modules.isEmpty()) return;
+
+        // Filter to modules that actually scope this package
+        List<ModuleInfo> scoped = new java.util.ArrayList<>();
+        for (ModuleInfo m : modules) {
+            if (m != null && m.enabled && m.isAppHooked(packageName)) {
+                scoped.add(m);
+            }
+        }
+        if (scoped.isEmpty()) {
+            if (logger != null) {
+                logger.v("injectProcessViaRoot: " + packageName
+                    + " not in any module scope — skipping");
+            }
+            return;
+        }
+
+        if (!ensurePayloadReady()) {
+            if (logger != null) {
+                logger.w("injectProcessViaRoot: payload not ready for " + packageName);
+            }
+            return;
+        }
+
+        final String base = resolveShellBaseDir();
+        // libshizuposed.so is deployed by ensurePayloadReady into the libs subdir
+        final String soPath = base + "/libs/libshizuposed.so";
+
+        if (logger != null) {
+            logger.i("injectProcessViaRoot: injecting " + packageName
+                + " (pid=" + pid + ", uid=" + uid + ") via ptrace root path");
+        }
+
+        launchExecutor.execute(() -> {
+            try {
+                RootInjector.Result r = RootInjector.inject(
+                    ShizuPosedService.this, pid, soPath, "xposed_init");
+                if (r.success) {
+                    if (logger != null) {
+                        logger.i("injectProcessViaRoot: SUCCESS for " + packageName
+                            + " (pid=" + pid + ")");
+                    }
+                    // Track as hooked
+                    HookedProcess hp = new HookedProcess();
+                    hp.setProcessName(packageName);
+                    hp.setPid(pid);
+                    hp.setUid(uid);
+                    hp.setHooked(true);
+                    hp.setHookedAt(System.currentTimeMillis());
+                    if (processMonitor != null) {
+                        processMonitor.addHookedProcess(hp);
+                    }
+                } else if (r.exitCode == 2) {
+                    if (logger != null) {
+                        logger.w("injectProcessViaRoot: dlopen NULL for " + packageName
+                            + " — SELinux blocked cross-domain load. "
+                            + "Output: " + r.output);
+                    }
+                } else {
+                    if (logger != null) {
+                        logger.e("injectProcessViaRoot: FAILED for " + packageName
+                            + " exit=" + r.exitCode
+                            + " output=" + r.output);
+                    }
+                }
+            } catch (Throwable t) {
+                if (logger != null) {
+                    logger.e("injectProcessViaRoot threw for " + packageName
+                        + ": " + t.getMessage());
+                }
+            }
+        });
     }
 
     private boolean isPackageScoped(String packageName) {
