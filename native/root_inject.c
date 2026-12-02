@@ -25,7 +25,6 @@
 #include <unistd.h>
 #include <errno.h>
 #include <fcntl.h>
-#include <dlfcn.h>
 #include <sys/ptrace.h>
 #include <sys/wait.h>
 #include <sys/uio.h>
@@ -139,46 +138,106 @@ static uint64_t find_lib_base(pid_t pid, const char *libname) {
 /* ───────────────────────────────────────────────
  * Find the virtual address of a symbol in a
  * library as mapped into the target process.
- * Loads the ELF from disk, finds the symbol's
- * offset, adds the remote base.
+ *
+ * Parses the ELF64 file on disk to find the
+ * symbol's value (virtual address relative to
+ * load base = 0), then adds the remote_base.
+ * No dlopen/dlsym — static-binary safe.
  * ─────────────────────────────────────────────── */
 
 static uint64_t find_remote_sym(const char *libpath,
                                  const char *sym,
                                  uint64_t remote_base) {
-    void *handle = dlopen(libpath, RTLD_LAZY | RTLD_LOCAL);
-    if (!handle) {
-        fprintf(stderr, "dlopen local %s: %s\n", libpath, dlerror());
-        return 0;
-    }
-    void *local_sym = dlsym(handle, sym);
-    if (!local_sym) {
-        fprintf(stderr, "dlsym %s: %s\n", sym, dlerror());
-        dlclose(handle);
+    int fd = open(libpath, O_RDONLY);
+    if (fd < 0) {
+        fprintf(stderr, "open %s: %s\n", libpath, strerror(errno));
         return 0;
     }
 
-    /* Get the base of THIS process's mapping of the library */
-    uint64_t local_base = find_lib_base(getpid(), strrchr(libpath, '/') ?
-                                         strrchr(libpath, '/') + 1 : libpath);
-    if (!local_base) {
-        /* fallback: scan for the library's load address via dl_iterate_phdr
-         * is complex; use a simpler approach via /proc/self/maps */
-        char maps_path[] = "/proc/self/maps";
-        FILE *f = fopen(maps_path, "r");
-        char line[512];
-        const char *basename = strrchr(libpath, '/') ? strrchr(libpath, '/') + 1 : libpath;
-        while (fgets(line, sizeof(line), f)) {
-            if (!strstr(line, basename)) continue;
-            sscanf(line, "%lx", &local_base);
+    /* Read ELF header */
+    Elf64_Ehdr ehdr;
+    if (read(fd, &ehdr, sizeof(ehdr)) != sizeof(ehdr)
+        || ehdr.e_ident[0] != 0x7f
+        || ehdr.e_ident[1] != 'E') {
+        fprintf(stderr, "%s: not an ELF file\n", libpath);
+        close(fd);
+        return 0;
+    }
+
+    /* Walk section headers to find .dynsym + .dynstr */
+    uint64_t sym_off = 0, sym_size = 0, sym_entsize = 0;
+    uint64_t str_off = 0;
+
+    off_t shoff = (off_t)ehdr.e_shoff;
+    uint16_t shentsize = ehdr.e_shentsize;
+    uint16_t shnum     = ehdr.e_shnum;
+    uint16_t shstrndx  = ehdr.e_shstrndx;
+
+    /* Read section name string table first */
+    Elf64_Shdr shstrhdr;
+    lseek(fd, shoff + shstrndx * shentsize, SEEK_SET);
+    read(fd, &shstrhdr, sizeof(shstrhdr));
+
+    char *shstrtab = malloc(shstrhdr.sh_size);
+    if (!shstrtab) { close(fd); return 0; }
+    lseek(fd, (off_t)shstrhdr.sh_offset, SEEK_SET);
+    read(fd, shstrtab, shstrhdr.sh_size);
+
+    for (uint16_t i = 0; i < shnum; i++) {
+        Elf64_Shdr shdr;
+        lseek(fd, shoff + i * shentsize, SEEK_SET);
+        read(fd, &shdr, sizeof(shdr));
+        const char *name = shstrtab + shdr.sh_name;
+        if (shdr.sh_type == SHT_DYNSYM && strcmp(name, ".dynsym") == 0) {
+            sym_off     = shdr.sh_offset;
+            sym_size    = shdr.sh_size;
+            sym_entsize = shdr.sh_entsize;
+        }
+        if (shdr.sh_type == SHT_STRTAB && strcmp(name, ".dynstr") == 0) {
+            str_off = shdr.sh_offset;
+        }
+    }
+    free(shstrtab);
+
+    if (!sym_off || !str_off || !sym_entsize) {
+        fprintf(stderr, "%s: no .dynsym/.dynstr\n", libpath);
+        close(fd);
+        return 0;
+    }
+
+    /* Read the string table */
+    /* We'll look up names on demand by seeking into str_off + st_name */
+
+    uint64_t result = 0;
+    uint64_t count = sym_size / sym_entsize;
+    for (uint64_t i = 0; i < count; i++) {
+        Elf64_Sym esym;
+        lseek(fd, (off_t)(sym_off + i * sym_entsize), SEEK_SET);
+        if (read(fd, &esym, sizeof(esym)) != sizeof(esym)) break;
+        if (esym.st_value == 0) continue;
+
+        /* Read symbol name */
+        char name_buf[256];
+        lseek(fd, (off_t)(str_off + esym.st_name), SEEK_SET);
+        ssize_t nr = read(fd, name_buf, sizeof(name_buf) - 1);
+        if (nr <= 0) continue;
+        name_buf[nr] = '\0';
+        /* Terminate at first null within the buffer */
+        name_buf[strnlen(name_buf, sizeof(name_buf) - 1)] = '\0';
+
+        if (strcmp(name_buf, sym) == 0) {
+            result = esym.st_value;
             break;
         }
-        fclose(f);
     }
 
-    uint64_t offset = (uint64_t)local_sym - local_base;
-    dlclose(handle);
-    return remote_base + offset;
+    close(fd);
+
+    if (!result) {
+        fprintf(stderr, "symbol '%s' not found in %s\n", sym, libpath);
+        return 0;
+    }
+    return remote_base + result;
 }
 
 /* ───────────────────────────────────────────────
