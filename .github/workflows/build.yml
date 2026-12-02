@@ -28,22 +28,54 @@ jobs:
           cache: gradle
 
       # ── 3. NDK — build root_inject.c → aarch64 static binary ─────
-      - name: Set up Android NDK
-        uses: android-actions/setup-android@v3
-
-      - name: Install NDK 27
+      # GitHub-hosted ubuntu-latest ships NDK 27; use it directly
+      # without sdkmanager to avoid license-acceptance failures.
+      - name: Locate NDK and build root_inject (aarch64 static)
         run: |
-          sdkmanager "ndk;27.2.12479018"
-          echo "NDK_HOME=$ANDROID_SDK_ROOT/ndk/27.2.12479018" >> $GITHUB_ENV
+          set -e
+          # Prefer the version pinned in local.properties if present
+          NDK_VER=$(grep ndk.dir local.properties 2>/dev/null | cut -d= -f2 | xargs basename || true)
 
-      - name: Build root_inject (aarch64 static)
-        run: |
-          CC="$NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android35-clang"
+          # Find any installed NDK 27.x under ANDROID_SDK_ROOT
+          NDK_ROOT=""
+          for candidate in \
+              "$ANDROID_SDK_ROOT/ndk/27.2.12479018" \
+              "$ANDROID_SDK_ROOT/ndk/27.1.12297006" \
+              "$ANDROID_NDK_HOME" \
+              "$ANDROID_NDK"; do
+            if [ -d "${candidate:-}" ]; then
+              NDK_ROOT="$candidate"
+              break
+            fi
+          done
+
+          # Last resort: pick newest installed NDK
+          if [ -z "$NDK_ROOT" ] && [ -d "$ANDROID_SDK_ROOT/ndk" ]; then
+            NDK_ROOT=$(ls -d "$ANDROID_SDK_ROOT"/ndk/*/  2>/dev/null | sort -V | tail -1)
+            NDK_ROOT="${NDK_ROOT%/}"
+          fi
+
+          if [ -z "$NDK_ROOT" ]; then
+            echo "ERROR: no NDK found under $ANDROID_SDK_ROOT/ndk"
+            ls "$ANDROID_SDK_ROOT" || true
+            exit 1
+          fi
+          echo "Using NDK: $NDK_ROOT"
+
+          CC="$NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android35-clang"
+          if [ ! -f "$CC" ]; then
+            # Fall back to android26 if 35 not present
+            CC=$(ls "$NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin/"aarch64-linux-android*-clang \
+                 | grep -v '++' | sort -V | tail -1)
+          fi
+          echo "Compiler: $CC"
+
           "$CC" \
             -static \
             -O2 \
             -o app/src/main/assets/root_inject \
             native/root_inject.c
+
           echo "Built: $(file app/src/main/assets/root_inject)"
           ls -lh app/src/main/assets/root_inject
 
