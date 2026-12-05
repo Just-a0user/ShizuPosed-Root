@@ -1,270 +1,344 @@
-// root_inject.c — aarch64, Android 17, no libdl dependency
-// Injects a .so into an already-running process via ptrace + remote dlopen.
-// dlopen address resolved by parsing the target's ELF from disk directly.
-// Build: aarch64-linux-android29-clang -static -O2 -Wall -Wextra -o root_inject root_inject.c
-// Usage: su -c "root_inject <pid> <path_to_so> [entry_symbol]"
-
 #include <stdio.h>
 #include <stdlib.h>
-#include <stdint.h>
 #include <string.h>
+#include <stdint.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <unistd.h>
-#include <errno.h>
 #include <sys/ptrace.h>
 #include <sys/wait.h>
 #include <sys/uio.h>
+#include <sys/mman.h>
 #include <elf.h>
 
-typedef struct user_pt_regs regs_t;
+typedef struct {
+    uint64_t x[31];
+    uint64_t sp, pc, pstate;
+} aarch64_regs;
 
-// ── ELF sym resolution (no dlopen/dlsym) ─────────────────────────────────────
+static int      get_regs(pid_t pid, aarch64_regs *r);
+static int      set_regs(pid_t pid, const aarch64_regs *r);
+static int      write_mem(pid_t pid, uint64_t addr, const void *buf, size_t n);
+static int      read_mem(pid_t pid, uint64_t addr, void *buf, size_t n);
+static uint64_t find_map_base(pid_t pid, const char *name);
+static uint64_t elf_sym_offset(const char *path, const char *sym);
+static uint64_t scan_svc0_gadget(pid_t pid, uint64_t text_base, size_t scan_len);
+static uint64_t remote_call(pid_t pid, uint64_t func,
+                             uint64_t a0, uint64_t a1, uint64_t a2,
+                             uint64_t a3, uint64_t a4, uint64_t a5,
+                             uint64_t scratch_rw);
+static uint64_t remote_mmap(pid_t pid, uint64_t mmap_fn,
+                             uint64_t svc_gadget, uint64_t scratch_rw,
+                             size_t len, int prot, int flags);
 
-static uintptr_t maps_find_base(pid_t pid, const char *name) {
+static int get_regs(pid_t pid, aarch64_regs *r) {
+    struct iovec iov = { r, sizeof(*r) };
+    return ptrace(PTRACE_GETREGSET, pid, (void*)NT_PRSTATUS, &iov);
+}
+
+static int set_regs(pid_t pid, const aarch64_regs *r) {
+    struct iovec iov = { (void*)r, sizeof(*r) };
+    return ptrace(PTRACE_SETREGSET, pid, (void*)NT_PRSTATUS, &iov);
+}
+
+static int write_mem(pid_t pid, uint64_t addr, const void *buf, size_t n) {
+    const uint8_t *p = buf;
+    size_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        uint64_t word;
+        memcpy(&word, p + i, 8);
+        if (ptrace(PTRACE_POKEDATA, pid, (void*)(addr + i), (void*)word) < 0)
+            return -1;
+    }
+    if (i < n) {
+        uint64_t word = 0;
+        read_mem(pid, addr + i, &word, 8);
+        memcpy(&word, p + i, n - i);
+        if (ptrace(PTRACE_POKEDATA, pid, (void*)(addr + i), (void*)word) < 0)
+            return -1;
+    }
+    return 0;
+}
+
+static int read_mem(pid_t pid, uint64_t addr, void *buf, size_t n) {
+    uint8_t *p = buf;
+    size_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        errno = 0;
+        long w = ptrace(PTRACE_PEEKDATA, pid, (void*)(addr + i), NULL);
+        if (w == -1 && errno) return -1;
+        memcpy(p + i, &w, 8);
+    }
+    if (i < n) {
+        errno = 0;
+        long w = ptrace(PTRACE_PEEKDATA, pid, (void*)(addr + i), NULL);
+        if (w == -1 && errno) return -1;
+        memcpy(p + i, &w, n - i);
+    }
+    return 0;
+}
+
+static uint64_t find_map_base(pid_t pid, const char *name) {
     char path[64];
     snprintf(path, sizeof(path), "/proc/%d/maps", pid);
     FILE *f = fopen(path, "r");
     if (!f) return 0;
-
     char line[512];
-    uintptr_t base = 0;
+    uint64_t base = 0;
     while (fgets(line, sizeof(line), f)) {
-        if (!strstr(line, "r-xp") && !strstr(line, "r--p")) continue;
-        if (!strstr(line, name)) continue;
-        base = (uintptr_t)strtoull(line, NULL, 16);
-        break;
+        if (strstr(line, name)) {
+            base = (uint64_t)strtoull(line, NULL, 16);
+            break;
+        }
     }
     fclose(f);
     return base;
 }
 
-static int maps_find_path(pid_t pid, const char *name, char *out, size_t out_sz) {
-    char path[64];
-    snprintf(path, sizeof(path), "/proc/%d/maps", pid);
-    FILE *f = fopen(path, "r");
-    if (!f) return -1;
-
-    char line[512];
-    int found = 0;
-    while (fgets(line, sizeof(line), f)) {
-        if (!strstr(line, name)) continue;
-        char *p = strrchr(line, ' ');
-        if (!p) continue;
-        p++;
-        size_t len = strlen(p);
-        if (len && p[len-1] == '\n') p[--len] = '\0';
-        if (len == 0) continue;
-        strncpy(out, p, out_sz - 1);
-        out[out_sz - 1] = '\0';
-        found = 1;
-        break;
+static uint64_t elf_sym_offset(const char *path, const char *sym) {
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return 0;
+    Elf64_Ehdr eh;
+    if (read(fd, &eh, sizeof(eh)) != sizeof(eh)) { close(fd); return 0; }
+    lseek(fd, (off_t)eh.e_shoff, SEEK_SET);
+    Elf64_Shdr *shdrs = malloc(eh.e_shnum * sizeof(Elf64_Shdr));
+    if (!shdrs) { close(fd); return 0; }
+    if (read(fd, shdrs, eh.e_shnum * sizeof(Elf64_Shdr)) !=
+            (ssize_t)(eh.e_shnum * sizeof(Elf64_Shdr))) {
+        free(shdrs); close(fd); return 0;
     }
-    fclose(f);
-    return found ? 0 : -1;
+    uint64_t off = 0;
+    for (int i = 0; i < eh.e_shnum && !off; i++) {
+        if (shdrs[i].sh_type != SHT_DYNSYM) continue;
+        Elf64_Shdr *strtab_sh = &shdrs[shdrs[i].sh_link];
+        char *strtab = malloc(strtab_sh->sh_size);
+        if (!strtab) break;
+        lseek(fd, (off_t)strtab_sh->sh_offset, SEEK_SET);
+        read(fd, strtab, strtab_sh->sh_size);
+        size_t nsym = shdrs[i].sh_size / sizeof(Elf64_Sym);
+        Elf64_Sym *syms = malloc(shdrs[i].sh_size);
+        if (!syms) { free(strtab); break; }
+        lseek(fd, (off_t)shdrs[i].sh_offset, SEEK_SET);
+        read(fd, syms, shdrs[i].sh_size);
+        for (size_t j = 0; j < nsym; j++) {
+            if (!strcmp(strtab + syms[j].st_name, sym)) {
+                off = syms[j].st_value;
+                break;
+            }
+        }
+        free(syms);
+        free(strtab);
+    }
+    free(shdrs);
+    close(fd);
+    return off;
 }
 
-static uintptr_t elf_sym_offset(const char *so_path, const char *sym_name) {
-    int fd = open(so_path, O_RDONLY);
-    if (fd < 0) { perror("open so"); return 0; }
-
-    Elf64_Ehdr ehdr;
-    if (read(fd, &ehdr, sizeof(ehdr)) != sizeof(ehdr)) goto fail;
-    if (memcmp(ehdr.e_ident, ELFMAG, SELFMAG) != 0) goto fail;
-    if (ehdr.e_ident[EI_CLASS] != ELFCLASS64) goto fail;
-    if (ehdr.e_shoff == 0 || ehdr.e_shnum == 0) goto fail;
-
-    size_t shdr_sz = ehdr.e_shnum * sizeof(Elf64_Shdr);
-    Elf64_Shdr *shdrs = malloc(shdr_sz);
-    if (!shdrs) goto fail;
-
-    if (lseek(fd, (off_t)ehdr.e_shoff, SEEK_SET) < 0) { free(shdrs); goto fail; }
-    if (read(fd, shdrs, shdr_sz) != (ssize_t)shdr_sz) { free(shdrs); goto fail; }
-
-    Elf64_Shdr *dynsym_sh = NULL;
-    for (int i = 0; i < ehdr.e_shnum; i++) {
-        if (shdrs[i].sh_type == SHT_DYNSYM) {
-            dynsym_sh = &shdrs[i];
+static uint64_t scan_svc0_gadget(pid_t pid, uint64_t text_base, size_t scan_len) {
+    if (scan_len > 0x200000) scan_len = 0x200000;
+    uint8_t *buf = malloc(scan_len);
+    if (!buf) return 0;
+    size_t got = 0;
+    while (got < scan_len) {
+        size_t chunk = scan_len - got;
+        if (chunk > 4096) chunk = 4096;
+        if (read_mem(pid, text_base + got, buf + got, chunk) < 0) break;
+        got += chunk;
+    }
+    uint64_t result = 0;
+    for (size_t i = 0; i + 4 <= got; i += 4) {
+        uint32_t insn;
+        memcpy(&insn, buf + i, 4);
+        if (insn == 0xd4000001u) {
+            result = text_base + i;
             break;
         }
     }
-    if (!dynsym_sh || dynsym_sh->sh_link >= (unsigned)ehdr.e_shnum) {
-        free(shdrs); goto fail;
-    }
-
-    Elf64_Shdr *dynstr_sh = &shdrs[dynsym_sh->sh_link];
-
-    char *strtab = malloc(dynstr_sh->sh_size);
-    if (!strtab) { free(shdrs); goto fail; }
-    if (lseek(fd, (off_t)dynstr_sh->sh_offset, SEEK_SET) < 0) {
-        free(strtab); free(shdrs); goto fail;
-    }
-    if (read(fd, strtab, dynstr_sh->sh_size) != (ssize_t)dynstr_sh->sh_size) {
-        free(strtab); free(shdrs); goto fail;
-    }
-
-    size_t nsyms = dynsym_sh->sh_size / sizeof(Elf64_Sym);
-    Elf64_Sym *syms = malloc(dynsym_sh->sh_size);
-    if (!syms) { free(strtab); free(shdrs); goto fail; }
-    if (lseek(fd, (off_t)dynsym_sh->sh_offset, SEEK_SET) < 0) {
-        free(syms); free(strtab); free(shdrs); goto fail;
-    }
-    if (read(fd, syms, dynsym_sh->sh_size) != (ssize_t)dynsym_sh->sh_size) {
-        free(syms); free(strtab); free(shdrs); goto fail;
-    }
-
-    uintptr_t offset = 0;
-    for (size_t i = 0; i < nsyms; i++) {
-        if (syms[i].st_name >= dynstr_sh->sh_size) continue;
-        if (strcmp(&strtab[syms[i].st_name], sym_name) == 0) {
-            offset = (uintptr_t)syms[i].st_value;
-            break;
-        }
-    }
-
-    free(syms); free(strtab); free(shdrs);
-    close(fd);
-    return offset;
-
-fail:
-    close(fd);
-    return 0;
+    free(buf);
+    return result;
 }
 
-static uintptr_t resolve_remote_sym(pid_t pid, const char *lib_name,
-                                     const char *sym_name) {
-    char so_path[512];
-    if (maps_find_path(pid, lib_name, so_path, sizeof(so_path)) != 0) {
-        fprintf(stderr, "resolve: %s not mapped in pid %d\n", lib_name, pid);
-        return 0;
-    }
-    uintptr_t base = maps_find_base(pid, lib_name);
-    if (!base) {
-        fprintf(stderr, "resolve: no executable base for %s\n", lib_name);
-        return 0;
-    }
-    uintptr_t off = elf_sym_offset(so_path, sym_name);
-    if (!off) {
-        fprintf(stderr, "resolve: %s not found in %s\n", sym_name, so_path);
-        return 0;
-    }
-    uintptr_t va = base + off;
-    fprintf(stderr, "resolve: %s!%s = 0x%lx\n", lib_name, sym_name, va);
-    return va;
-}
-
-// ── ptrace helpers ────────────────────────────────────────────────────────────
-
-static int read_regs(pid_t pid, regs_t *r) {
-    struct iovec iov = { r, sizeof(*r) };
-    return ptrace(PTRACE_GETREGSET, pid, (void*)(uintptr_t)1, &iov);
-}
-static int write_regs(pid_t pid, regs_t *r) {
-    struct iovec iov = { r, sizeof(*r) };
-    return ptrace(PTRACE_SETREGSET, pid, (void*)(uintptr_t)1, &iov);
-}
-static int write_mem(pid_t pid, uintptr_t addr, const void *data, size_t len) {
-    struct iovec l = { (void*)data, len };
-    struct iovec rem = { (void*)addr, len };
-    return process_vm_writev(pid, &l, 1, &rem, 1, 0) == (ssize_t)len ? 0 : -1;
-}
-
-static int remote_call(pid_t pid, uintptr_t func, uintptr_t arg0, uintptr_t arg1,
-                        uintptr_t *retval) {
-    regs_t orig, r;
-    if (read_regs(pid, &orig) != 0) { perror("GETREGSET"); return -1; }
-    r = orig;
-    r.regs[0]  = arg0;
-    r.regs[1]  = arg1;
-    r.pc       = func;
-    r.regs[30] = 0x4; // LR → unmapped → signal → waitpid catches it
-
-    if (write_regs(pid, &r) != 0) { perror("SETREGSET"); return -1; }
-    if (ptrace(PTRACE_CONT, pid, NULL, NULL) != 0) { perror("CONT"); return -1; }
-
+static uint64_t remote_call(pid_t pid, uint64_t func,
+                             uint64_t a0, uint64_t a1, uint64_t a2,
+                             uint64_t a3, uint64_t a4, uint64_t a5,
+                             uint64_t scratch_rw) {
+    aarch64_regs saved, r;
+    if (get_regs(pid, &saved) < 0) return (uint64_t)-1;
+    uint32_t brk0 = 0xd4200000u;
+    uint32_t saved_stub[2];
+    read_mem(pid, scratch_rw, saved_stub, 8);
+    write_mem(pid, scratch_rw, &brk0, 4);
+    r = saved;
+    r.x[0]  = a0; r.x[1] = a1; r.x[2] = a2;
+    r.x[3]  = a3; r.x[4] = a4; r.x[5] = a5;
+    r.x[30] = scratch_rw;
+    r.pc    = func;
+    set_regs(pid, &r);
+    ptrace(PTRACE_CONT, pid, NULL, NULL);
     int status;
     waitpid(pid, &status, 0);
-
-    regs_t after;
-    if (read_regs(pid, &after) != 0) { perror("post GETREGSET"); return -1; }
-    if (retval) *retval = after.regs[0];
-
-    write_regs(pid, &orig);
-    return 0;
+    if (!WIFSTOPPED(status)) {
+        set_regs(pid, &saved);
+        write_mem(pid, scratch_rw, saved_stub, 8);
+        return (uint64_t)-1;
+    }
+    aarch64_regs after;
+    get_regs(pid, &after);
+    uint64_t ret = after.x[0];
+    write_mem(pid, scratch_rw, saved_stub, 8);
+    set_regs(pid, &saved);
+    return ret;
 }
 
-// ── main ─────────────────────────────────────────────────────────────────────
+static uint64_t remote_mmap(pid_t pid, uint64_t mmap_fn __attribute__((unused)),
+                             uint64_t svc_gadget, uint64_t scratch_rw __attribute__((unused)),
+                             size_t len, int prot, int flags) {
+    aarch64_regs saved, r;
+    if (get_regs(pid, &saved) < 0) return (uint64_t)-1;
+    r = saved;
+    r.x[0] = 0;
+    r.x[1] = (uint64_t)len;
+    r.x[2] = (uint64_t)prot;
+    r.x[3] = (uint64_t)flags;
+    r.x[4] = (uint64_t)-1;
+    r.x[5] = 0;
+    r.x[8] = 222;
+    r.pc   = svc_gadget;
+    set_regs(pid, &r);
+    int status;
+    ptrace(PTRACE_SYSCALL, pid, NULL, NULL);
+    waitpid(pid, &status, 0);
+    if (!WIFSTOPPED(status)) { set_regs(pid, &saved); return (uint64_t)-1; }
+    ptrace(PTRACE_SYSCALL, pid, NULL, NULL);
+    waitpid(pid, &status, 0);
+    if (!WIFSTOPPED(status)) { set_regs(pid, &saved); return (uint64_t)-1; }
+    aarch64_regs after;
+    get_regs(pid, &after);
+    uint64_t result = after.x[0];
+    set_regs(pid, &saved);
+    return result;
+}
 
-int main(int argc, char **argv) {
-    if (argc < 3) {
-        fprintf(stderr, "usage: root_inject <pid> <path_to.so> [entry_symbol]\n");
+static uint64_t bootstrap_scratch(pid_t pid, uint64_t svc_gadget) {
+    return remote_mmap(pid, 0, svc_gadget, 0,
+                       4096, PROT_READ | PROT_WRITE,
+                       MAP_PRIVATE | MAP_ANONYMOUS);
+}
+
+int main(int argc, char *argv[]) {
+    if (argc < 4) {
+        fprintf(stderr, "usage: root_inject <pid> <so_path> <entry_sym>\n");
         return 1;
     }
+    pid_t  target  = (pid_t)atoi(argv[1]);
+    char  *so_path = argv[2];
+    char  *entry   = argv[3];
 
-    pid_t pid       = (pid_t)atoi(argv[1]);
-    const char *so  = argv[2];
-    const char *sym = argc > 3 ? argv[3] : NULL;
-
-    uintptr_t dlopen_va = resolve_remote_sym(pid, "libdl.so", "dlopen");
-    if (!dlopen_va)
-        dlopen_va = resolve_remote_sym(pid, "libc.so", "dlopen");
-    if (!dlopen_va) {
-        fprintf(stderr, "cannot resolve dlopen in target\n");
-        return 1;
-    }
-
-    uintptr_t dlsym_va = 0;
-    if (sym) {
-        dlsym_va = resolve_remote_sym(pid, "libdl.so", "dlsym");
-        if (!dlsym_va)
-            dlsym_va = resolve_remote_sym(pid, "libc.so", "dlsym");
-    }
-
-    if (ptrace(PTRACE_ATTACH, pid, NULL, NULL) != 0) {
-        perror("PTRACE_ATTACH — run via su");
+    if (ptrace(PTRACE_ATTACH, target, NULL, NULL) < 0) {
+        fprintf(stderr, "[err] ptrace attach: %s\n", strerror(errno));
         return 1;
     }
     int status;
-    waitpid(pid, &status, 0);
+    waitpid(target, &status, 0);
 
-    regs_t r;
-    read_regs(pid, &r);
-    uintptr_t scratch = r.sp - 512;
-
-    size_t so_len = strlen(so) + 1;
-    if (write_mem(pid, scratch, so, so_len) != 0) {
-        fprintf(stderr, "write_mem failed\n");
-        ptrace(PTRACE_DETACH, pid, NULL, NULL);
+    uint64_t libc_base = find_map_base(target, "/apex/com.android.runtime/lib64/bionic/libc.so");
+    if (!libc_base) libc_base = find_map_base(target, "libc.so");
+    if (!libc_base) {
+        fprintf(stderr, "[err] libc not found\n");
+        ptrace(PTRACE_DETACH, target, NULL, NULL);
         return 1;
     }
 
-    uintptr_t handle = 0;
-    if (remote_call(pid, dlopen_va, scratch, 2, &handle) != 0) {
-        fprintf(stderr, "remote dlopen call failed\n");
-        ptrace(PTRACE_DETACH, pid, NULL, NULL);
+    uint64_t svc_gadget = scan_svc0_gadget(target, libc_base, 0x80000);
+    if (!svc_gadget) {
+        fprintf(stderr, "[err] no svc #0 gadget found\n");
+        ptrace(PTRACE_DETACH, target, NULL, NULL);
         return 1;
     }
-    if (!handle) {
-        fprintf(stderr, "remote dlopen returned NULL — SELinux likely blocking\n");
-        ptrace(PTRACE_DETACH, pid, NULL, NULL);
+    fprintf(stderr, "[inf] svc #0 gadget @ 0x%lx\n", svc_gadget);
+
+    uint64_t scratch = bootstrap_scratch(target, svc_gadget);
+    if (scratch == (uint64_t)-1ULL || scratch > (uint64_t)(-4096LL)) {
+        fprintf(stderr, "[err] remote_mmap failed (ret=0x%lx)\n", scratch);
+        ptrace(PTRACE_DETACH, target, NULL, NULL);
         return 1;
     }
-    fprintf(stderr, "dlopen succeeded, handle=0x%lx\n", handle);
+    fprintf(stderr, "[inf] scratch RW page @ 0x%lx\n", scratch);
 
-    if (sym && dlsym_va) {
-        uintptr_t sym_scratch = scratch + so_len + 8;
-        size_t sym_len = strlen(sym) + 1;
-        write_mem(pid, sym_scratch, sym, sym_len);
-
-        uintptr_t entry = 0;
-        remote_call(pid, dlsym_va, handle, sym_scratch, &entry);
-        if (entry) {
-            fprintf(stderr, "calling %s at 0x%lx\n", sym, entry);
-            remote_call(pid, entry, 0, 0, NULL);
-        } else {
-            fprintf(stderr, "dlsym(%s) returned NULL\n", sym);
+    char libc_path[256];
+    {
+        char mpath[64];
+        snprintf(mpath, sizeof(mpath), "/proc/%d/maps", target);
+        FILE *f = fopen(mpath, "r");
+        char line[512];
+        libc_path[0] = 0;
+        while (f && fgets(line, sizeof(line), f)) {
+            if (strstr(line, "libc.so") && strstr(line, "r-xp")) {
+                char *p = strchr(line, '/');
+                if (p) {
+                    strncpy(libc_path, p, sizeof(libc_path)-1);
+                    libc_path[strcspn(libc_path, "\n")] = 0;
+                    break;
+                }
+            }
         }
+        if (f) fclose(f);
+    }
+    if (!libc_path[0])
+        strcpy(libc_path, "/apex/com.android.runtime/lib64/bionic/libc.so");
+
+    uint64_t dlopen_off = elf_sym_offset(libc_path, "dlopen");
+    uint64_t dlsym_off  = elf_sym_offset(libc_path, "dlsym");
+    if (!dlopen_off || !dlsym_off) {
+        dlopen_off = elf_sym_offset(libc_path, "__loader_dlopen");
+        dlsym_off  = elf_sym_offset(libc_path, "__loader_dlsym");
+    }
+    uint64_t dlopen_fn = libc_base + dlopen_off;
+    uint64_t dlsym_fn  = libc_base + dlsym_off;
+    fprintf(stderr, "[inf] dlopen=0x%lx dlsym=0x%lx\n", dlopen_fn, dlsym_fn);
+
+    size_t path_len = strlen(so_path) + 1;
+    write_mem(target, scratch, so_path, path_len);
+
+    uint64_t handle = remote_call(target, dlopen_fn,
+                                  scratch, 2, 0, 0, 0, 0,
+                                  scratch + path_len + 8);
+    if (!handle || handle == (uint64_t)-1ULL) {
+        fprintf(stderr, "[err] dlopen returned NULL\n");
+        ptrace(PTRACE_DETACH, target, NULL, NULL);
+        return 2;
+    }
+    fprintf(stderr, "[inf] dlopen handle=0x%lx\n", handle);
+
+    size_t entry_len = strlen(entry) + 1;
+    uint64_t entry_addr = scratch + 512;
+    write_mem(target, entry_addr, entry, entry_len);
+
+    uint64_t fn = remote_call(target, dlsym_fn,
+                              handle, entry_addr, 0, 0, 0, 0,
+                              scratch + 512 + entry_len + 8);
+    if (!fn || fn == (uint64_t)-1ULL) {
+        fprintf(stderr, "[err] dlsym(%s) returned NULL\n", entry);
+        ptrace(PTRACE_DETACH, target, NULL, NULL);
+        return 2;
+    }
+    fprintf(stderr, "[inf] entry fn=0x%lx\n", fn);
+
+    remote_call(target, fn, 0, 0, 0, 0, 0, 0, scratch + 1024);
+
+    {
+        aarch64_regs saved, r;
+        get_regs(target, &saved);
+        r = saved;
+        r.x[0] = scratch; r.x[1] = 4096; r.x[8] = 215;
+        r.pc   = svc_gadget;
+        set_regs(target, &r);
+        ptrace(PTRACE_SYSCALL, target, NULL, NULL); waitpid(target, &status, 0);
+        ptrace(PTRACE_SYSCALL, target, NULL, NULL); waitpid(target, &status, 0);
+        set_regs(target, &saved);
     }
 
-    ptrace(PTRACE_DETACH, pid, NULL, NULL);
+    ptrace(PTRACE_DETACH, target, NULL, NULL);
+    fprintf(stderr, "[inf] done\n");
     return 0;
 }
