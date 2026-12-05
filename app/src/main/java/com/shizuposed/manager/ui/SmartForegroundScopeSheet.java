@@ -331,10 +331,11 @@ public class SmartForegroundScopeSheet extends BottomSheetDialogFragment {
             // foreground monitor can never observe such a package,
             // so listing it is noise.
             //
-            // Note: uid=1000 packages (system server and friends)
-            // generally have no launcher activity but DO have a
-            // live process. The process probe keeps them listed.
-            if (hasNoUiAndNoProcess(ai, pm, runningProcs)) {
+            // uid=1000 packages are exempt: getRunningAppProcesses()
+            // only returns the caller's own processes (Android 8+),
+            // so system processes never appear in the snapshot — but
+            // they are always running by definition. Skip the probe.
+            if (uid != SYSTEM_UID && hasNoUiAndNoProcess(ai, pm, runningProcs)) {
                 droppedNoUi++;
                 Log.d(TAG, "dropped ui-less idle pkg: "
                     + ai.packageName + " (uid=" + ai.uid + ")");

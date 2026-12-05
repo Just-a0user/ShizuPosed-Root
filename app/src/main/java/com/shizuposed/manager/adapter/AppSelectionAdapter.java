@@ -145,7 +145,10 @@ public class AppSelectionAdapter extends RecyclerView.Adapter<AppSelectionAdapte
                     droppedProtected++;
                     continue;
                 }
-                if (isIdleUiLess(app, runningProcs)) {
+                // uid=1000 (system) processes are always running; getRunningAppProcesses()
+                // only returns the caller's own procs (Android 8+) so the probe would
+                // incorrectly drop them. Skip the idle check for uid=1000.
+                if (app.uid != 1000 && isIdleUiLess(app, runningProcs)) {
                     droppedNoUi++;
                     Log.d(TAG, "dropped ui-less idle pkg: "
                         + app.packageName

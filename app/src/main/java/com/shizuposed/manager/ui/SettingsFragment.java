@@ -307,7 +307,27 @@ public class SettingsFragment extends Fragment {
             swSyskuEnabled.setOnCheckedChangeListener(syskuToggleListener);
         }
         if (swRootInjection != null) {
-            swRootInjection.setOnCheckedChangeListener(rootInjectionListener);
+            // Disable the toggle until we confirm root is available.
+            // Check async so we don't block the UI thread with su -c id.
+            swRootInjection.setEnabled(false);
+            swRootInjection.setAlpha(0.4f);
+            new Thread(() -> {
+                boolean rootOk = com.shizuposed.manager.utils.ShellUtils.isRootAvailable();
+                if (!isAdded()) return;
+                requireActivity().runOnUiThread(() -> {
+                    if (swRootInjection == null) return;
+                    swRootInjection.setEnabled(rootOk);
+                    swRootInjection.setAlpha(rootOk ? 1.0f : 0.4f);
+                    if (!rootOk) {
+                        // Root not available — force off and persist
+                        swRootInjection.setOnCheckedChangeListener(null);
+                        swRootInjection.setChecked(false);
+                        RuntimePrefs.setRootInjectionEnabled(requireContext(), false);
+                    } else {
+                        swRootInjection.setOnCheckedChangeListener(rootInjectionListener);
+                    }
+                });
+            }, "root-check").start();
         }
 
         if (sliderScanInterval != null) {
@@ -594,10 +614,16 @@ public class SettingsFragment extends Fragment {
         }
 
         if (swRootInjection != null) {
+            // Only update checked state; listener + enabled state are
+            // managed by the async root-check in setupListeners().
             swRootInjection.setOnCheckedChangeListener(null);
             swRootInjection.setChecked(
                 RuntimePrefs.isRootInjectionEnabled(requireContext()));
-            swRootInjection.setOnCheckedChangeListener(rootInjectionListener);
+            // Re-attach listener only if toggle is currently enabled
+            // (i.e. the root-check already ran and confirmed root).
+            if (swRootInjection.isEnabled()) {
+                swRootInjection.setOnCheckedChangeListener(rootInjectionListener);
+            }
         }
 
         if (sliderScanInterval != null) {
