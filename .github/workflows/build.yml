@@ -82,3 +82,17 @@ jobs:
         with:
           name: ShizuPosed-Root-debug
           path: app/build/outputs/apk/debug/*.apk
+
+      - name: Bundle debug zip (APK + binary)
+        run: |
+          mkdir -p dist
+          cp app/build/outputs/apk/debug/*.apk dist/ShizuPosed-Root-debug.apk
+          cp app/src/main/assets/root_inject dist/root_inject-aarch64
+          cd dist
+          zip ShizuPosed-Root-debug.zip ShizuPosed-Root-debug.apk root_inject-aarch64
+
+      - name: Upload debug zip
+        uses: actions/upload-artifact@v4
+        with:
+          name: ShizuPosed-Root-debug-zip
+          path: dist/ShizuPosed-Root-debug.zip
