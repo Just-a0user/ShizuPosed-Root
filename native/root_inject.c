@@ -26,7 +26,7 @@ static uint64_t scan_svc0_gadget(pid_t pid, uint64_t text_base, size_t scan_len)
 static uint64_t remote_call(pid_t pid, uint64_t func,
                              uint64_t a0, uint64_t a1, uint64_t a2,
                              uint64_t a3, uint64_t a4, uint64_t a5,
-                             uint64_t scratch_rw);
+                             uint64_t scratch_rw, uint64_t exec_trap);
 static uint64_t remote_mmap(pid_t pid, uint64_t mmap_fn,
                              uint64_t svc_gadget, uint64_t scratch_rw,
                              size_t len, int prot, int flags);
@@ -158,34 +158,56 @@ static uint64_t scan_svc0_gadget(pid_t pid, uint64_t text_base, size_t scan_len)
     return result;
 }
 
+/*
+ * remote_call — redirects target PC to func, waits for brk #0 at exec_trap.
+ *
+ * exec_trap must point into an r-xp mapping (e.g. svc_gadget+4).
+ * We plant brk #0 there via PTRACE_POKEDATA (works on exec pages),
+ * set LR = exec_trap, run func, catch SIGTRAP, restore.
+ *
+ * scratch_rw is data-only: caller writes string args there before calling.
+ */
 static uint64_t remote_call(pid_t pid, uint64_t func,
                              uint64_t a0, uint64_t a1, uint64_t a2,
                              uint64_t a3, uint64_t a4, uint64_t a5,
-                             uint64_t scratch_rw) {
+                             uint64_t scratch_rw __attribute__((unused)),
+                             uint64_t exec_trap) {
     aarch64_regs saved, r;
     if (get_regs(pid, &saved) < 0) return (uint64_t)-1;
+
+    /* Save 8 bytes at exec_trap, plant brk #0 (0xd4200000) there.
+     * PTRACE_POKEDATA to r-xp pages is permitted by the kernel even
+     * when SELinux denies execmem — this is how debuggers set breakpoints. */
+    uint64_t saved_trap_word;
+    read_mem(pid, exec_trap, &saved_trap_word, 8);
     uint32_t brk0 = 0xd4200000u;
-    uint32_t saved_stub[2];
-    read_mem(pid, scratch_rw, saved_stub, 8);
-    write_mem(pid, scratch_rw, &brk0, 4);
+    uint64_t trap_patch;
+    memcpy(&trap_patch, &saved_trap_word, 8);
+    memcpy(&trap_patch, &brk0, 4);          /* patch low 4 bytes = brk #0 */
+    write_mem(pid, exec_trap, &trap_patch, 8);
+
     r = saved;
     r.x[0]  = a0; r.x[1] = a1; r.x[2] = a2;
     r.x[3]  = a3; r.x[4] = a4; r.x[5] = a5;
-    r.x[30] = scratch_rw;
+    r.x[30] = exec_trap;   /* LR → exec_trap; function returns here, hits brk #0 */
     r.pc    = func;
     set_regs(pid, &r);
+
     ptrace(PTRACE_CONT, pid, NULL, NULL);
     int status;
     waitpid(pid, &status, 0);
+
+    /* Restore exec page before anything else */
+    write_mem(pid, exec_trap, &saved_trap_word, 8);
+
     if (!WIFSTOPPED(status)) {
         set_regs(pid, &saved);
-        write_mem(pid, scratch_rw, saved_stub, 8);
         return (uint64_t)-1;
     }
+
     aarch64_regs after;
     get_regs(pid, &after);
     uint64_t ret = after.x[0];
-    write_mem(pid, scratch_rw, saved_stub, 8);
     set_regs(pid, &saved);
     return ret;
 }
@@ -202,7 +224,7 @@ static uint64_t remote_mmap(pid_t pid, uint64_t mmap_fn __attribute__((unused)),
     r.x[3] = (uint64_t)flags;
     r.x[4] = (uint64_t)-1;
     r.x[5] = 0;
-    r.x[8] = 222;
+    r.x[8] = 222;      /* __NR_mmap */
     r.pc   = svc_gadget;
     set_regs(pid, &r);
     int status;
@@ -220,6 +242,7 @@ static uint64_t remote_mmap(pid_t pid, uint64_t mmap_fn __attribute__((unused)),
 }
 
 static uint64_t bootstrap_scratch(pid_t pid, uint64_t svc_gadget) {
+    /* RW only — scratch is data (strings), never executed */
     return remote_mmap(pid, 0, svc_gadget, 0,
                        4096, PROT_READ | PROT_WRITE,
                        MAP_PRIVATE | MAP_ANONYMOUS);
@@ -256,6 +279,14 @@ int main(int argc, char *argv[]) {
         return 1;
     }
     fprintf(stderr, "[inf] svc #0 gadget @ 0x%lx\n", svc_gadget);
+
+    /*
+     * exec_trap = svc_gadget + 4: the instruction after svc #0 in libc's
+     * r-xp mapping. We plant brk #0 here as the LR trap for remote_call.
+     * PTRACE_POKEDATA to r-xp is the standard breakpoint mechanism;
+     * SELinux execmem does not apply.
+     */
+    uint64_t exec_trap = svc_gadget + 4;
 
     uint64_t scratch = bootstrap_scratch(target, svc_gadget);
     if (scratch == (uint64_t)-1ULL || scratch > (uint64_t)(-4096LL)) {
@@ -297,12 +328,17 @@ int main(int argc, char *argv[]) {
     uint64_t dlsym_fn  = libc_base + dlsym_off;
     fprintf(stderr, "[inf] dlopen=0x%lx dlsym=0x%lx\n", dlopen_fn, dlsym_fn);
 
+    /* scratch layout:
+     *   [0  .. path_len)        — so_path string
+     *   [512 .. 512+entry_len)  — entry symbol string
+     * exec_trap in libc r-xp is used as LR trap; scratch is data-only.
+     */
     size_t path_len = strlen(so_path) + 1;
     write_mem(target, scratch, so_path, path_len);
 
     uint64_t handle = remote_call(target, dlopen_fn,
                                   scratch, 2, 0, 0, 0, 0,
-                                  scratch + path_len + 8);
+                                  0 /* scratch_rw unused */, exec_trap);
     if (!handle || handle == (uint64_t)-1ULL) {
         fprintf(stderr, "[err] dlopen returned NULL\n");
         ptrace(PTRACE_DETACH, target, NULL, NULL);
@@ -316,7 +352,7 @@ int main(int argc, char *argv[]) {
 
     uint64_t fn = remote_call(target, dlsym_fn,
                               handle, entry_addr, 0, 0, 0, 0,
-                              scratch + 512 + entry_len + 8);
+                              0 /* scratch_rw unused */, exec_trap);
     if (!fn || fn == (uint64_t)-1ULL) {
         fprintf(stderr, "[err] dlsym(%s) returned NULL\n", entry);
         ptrace(PTRACE_DETACH, target, NULL, NULL);
@@ -324,13 +360,15 @@ int main(int argc, char *argv[]) {
     }
     fprintf(stderr, "[inf] entry fn=0x%lx\n", fn);
 
-    remote_call(target, fn, 0, 0, 0, 0, 0, 0, scratch + 1024);
+    remote_call(target, fn, 0, 0, 0, 0, 0, 0,
+                0 /* scratch_rw unused */, exec_trap);
 
+    /* munmap scratch RW page */
     {
         aarch64_regs saved, r;
         get_regs(target, &saved);
         r = saved;
-        r.x[0] = scratch; r.x[1] = 4096; r.x[8] = 215;
+        r.x[0] = scratch; r.x[1] = 4096; r.x[8] = 215;  /* __NR_munmap */
         r.pc   = svc_gadget;
         set_regs(target, &r);
         ptrace(PTRACE_SYSCALL, target, NULL, NULL); waitpid(target, &status, 0);
