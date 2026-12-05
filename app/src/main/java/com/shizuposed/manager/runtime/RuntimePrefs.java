@@ -41,6 +41,7 @@ public final class RuntimePrefs {
     private static final String KEY_SCAN_INTERVAL_MS      = "scan_interval_ms";
     private static final String KEY_HOOK_DELAY_MS          = "hook_delay_ms";
     private static final String KEY_ROOT_INJECTION_ENABLED = "root_injection_enabled";
+    private static final String KEY_ROOT_CONFIRMED          = "root_confirmed_by_user";
 
     /** 5 seconds. Matches the previous hardcoded default. */
     public static final int DEFAULT_SCAN_INTERVAL_MS = 5000;
@@ -98,5 +99,17 @@ public final class RuntimePrefs {
 
     public static void setRootInjectionEnabled(Context c, boolean v) {
         prefs(c).edit().putBoolean(KEY_ROOT_INJECTION_ENABLED, v).apply();
+    }
+
+    // ── Root confirmed by user ─────────────────────────────────────
+    // User has checked the "I have root" checkbox on the Home screen.
+    // Does NOT mean root is actually available; that's probed separately.
+
+    public static boolean isRootConfirmedByUser(Context c) {
+        return prefs(c).getBoolean(KEY_ROOT_CONFIRMED, false);
+    }
+
+    public static void setRootConfirmedByUser(Context c, boolean v) {
+        prefs(c).edit().putBoolean(KEY_ROOT_CONFIRMED, v).apply();
     }
 }

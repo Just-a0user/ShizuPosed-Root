@@ -12,7 +12,9 @@ import android.view.LayoutInflater;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.Button;
+import android.widget.CheckBox;
 import android.widget.ImageView;
+import android.widget.LinearLayout;
 import android.widget.TextView;
 import android.widget.Toast;
 
@@ -26,12 +28,18 @@ import com.shizuposed.manager.ShizuPosedManagerApp;
 import com.shizuposed.manager.core.ModuleLoader;
 import com.shizuposed.manager.core.ProcessMonitor;
 import com.shizuposed.manager.model.ModuleInfo;
+import com.shizuposed.manager.runtime.RuntimePrefs;
 import com.shizuposed.manager.service.ShizuPosedService;
 import com.shizuposed.manager.utils.Logger;
 
+import java.io.BufferedReader;
+import java.io.File;
+import java.io.FileReader;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 import de.robv.android.xposed.LSPosedManager;
 import de.robv.android.xposed.XposedBridge;
@@ -73,6 +81,16 @@ public class HomeFragment extends Fragment {
     private TextView tvShellPackage, tvShellUid;
     private TextView tvSystemVersion, tvDevice, tvSystemAbi;
     private TextView tvFrameworkApiProtection, tvFrameworkDexOptimize;
+
+    // Root status card fields
+    private ImageView ivRootDot, ivRootExpand;
+    private TextView tvRootStatusSub;
+    private CheckBox cbRootConfirmed;
+    private LinearLayout layoutRootDetails, rowRootHeader;
+    private TextView tvRootUid, tvRootMethod, tvRootCapPtrace, tvRootCapModule;
+    private TextView tvRootSelinux, tvRootInjectBin;
+    private boolean rootDetailsExpanded = false;
+    private final ExecutorService rootProbeExecutor = Executors.newSingleThreadExecutor();
 
     private Logger logger;
     private ProcessMonitor processMonitor;
@@ -148,6 +166,19 @@ public class HomeFragment extends Fragment {
         tvSystemAbi = null;
         tvFrameworkApiProtection = null;
         tvFrameworkDexOptimize = null;
+
+        ivRootDot = null;
+        ivRootExpand = null;
+        tvRootStatusSub = null;
+        cbRootConfirmed = null;
+        layoutRootDetails = null;
+        rowRootHeader = null;
+        tvRootUid = null;
+        tvRootMethod = null;
+        tvRootCapPtrace = null;
+        tvRootCapModule = null;
+        tvRootSelinux = null;
+        tvRootInjectBin = null;
     }
 
     @Override
@@ -197,6 +228,19 @@ public class HomeFragment extends Fragment {
         tvSystemAbi = view.findViewById(R.id.tvSystemAbi);
         tvFrameworkApiProtection = view.findViewById(R.id.tvFrameworkApiProtection);
         tvFrameworkDexOptimize = view.findViewById(R.id.tvFrameworkDexOptimize);
+
+        ivRootDot = view.findViewById(R.id.ivRootDot);
+        ivRootExpand = view.findViewById(R.id.ivRootExpand);
+        tvRootStatusSub = view.findViewById(R.id.tvRootStatusSub);
+        cbRootConfirmed = view.findViewById(R.id.cbRootConfirmed);
+        layoutRootDetails = view.findViewById(R.id.layoutRootDetails);
+        rowRootHeader = view.findViewById(R.id.rowRootHeader);
+        tvRootUid = view.findViewById(R.id.tvRootUid);
+        tvRootMethod = view.findViewById(R.id.tvRootMethod);
+        tvRootCapPtrace = view.findViewById(R.id.tvRootCapPtrace);
+        tvRootCapModule = view.findViewById(R.id.tvRootCapModule);
+        tvRootSelinux = view.findViewById(R.id.tvRootSelinux);
+        tvRootInjectBin = view.findViewById(R.id.tvRootInjectBin);
     }
 
     private void setupListeners() {
@@ -206,6 +250,209 @@ public class HomeFragment extends Fragment {
         if (btnStartService != null) {
             btnStartService.setOnClickListener(v -> startService());
         }
+        setupRootCard();
+    }
+
+    private void setupRootCard() {
+        if (cbRootConfirmed == null || rowRootHeader == null) return;
+        Context ctx = requireContext();
+
+        // Restore saved checkbox state
+        boolean confirmed = RuntimePrefs.isRootConfirmedByUser(ctx);
+        cbRootConfirmed.setChecked(confirmed);
+        updateRootDot(confirmed, false); // don't probe yet — wait for async
+
+        // Checkbox toggle — save and re-probe
+        cbRootConfirmed.setOnCheckedChangeListener((btn, checked) -> {
+            RuntimePrefs.setRootConfirmedByUser(ctx, checked);
+            if (checked) {
+                probeRootAsync();
+            } else {
+                updateRootDot(false, false);
+                if (tvRootStatusSub != null) tvRootStatusSub.setText("Tap to confirm");
+            }
+        });
+
+        // Header row tap — toggle details expand
+        rowRootHeader.setOnClickListener(v -> {
+            if (layoutRootDetails == null || ivRootExpand == null) return;
+            rootDetailsExpanded = !rootDetailsExpanded;
+            layoutRootDetails.setVisibility(
+                rootDetailsExpanded ? View.VISIBLE : View.GONE);
+            ivRootExpand.setImageResource(
+                rootDetailsExpanded ? R.drawable.ic_expand_less : R.drawable.ic_expand_more);
+            if (rootDetailsExpanded && cbRootConfirmed != null
+                    && cbRootConfirmed.isChecked()) {
+                probeRootAsync();
+            }
+        });
+
+        // If already confirmed, kick off a probe on load
+        if (confirmed) probeRootAsync();
+    }
+
+    /** Probe root capability on a background thread, update UI on main. */
+    private void probeRootAsync() {
+        if (!viewReady) return;
+        rootProbeExecutor.execute(() -> {
+            RootProbeResult r = probeRoot();
+            mainHandler.post(() -> {
+                if (!viewReady) return;
+                applyRootProbeResult(r);
+            });
+        });
+    }
+
+    private static final class RootProbeResult {
+        boolean rootAvailable;
+        String uid;
+        String method;
+        String capPtrace;
+        String capModule;
+        String selinux;
+        String injectBin;
+    }
+
+    private RootProbeResult probeRoot() {
+        RootProbeResult r = new RootProbeResult();
+        try {
+            // Try running 'id' as root via su
+            Process p = Runtime.getRuntime().exec(
+                new String[]{"su", "-c", "id && cat /proc/self/status | grep CapEff && cat /proc/self/attr/current 2>/dev/null"});
+            p.waitFor();
+            BufferedReader br = new BufferedReader(
+                new java.io.InputStreamReader(p.getInputStream()));
+            StringBuilder out = new StringBuilder();
+            String line;
+            while ((line = br.readLine()) != null) out.append(line).append("\n");
+            br.close();
+            String output = out.toString();
+
+            if (output.contains("uid=0")) {
+                r.rootAvailable = true;
+                r.uid = "0 (root)";
+
+                // Detect method
+                if (output.contains("ksu") || output.contains("KernelSU")) {
+                    r.method = "KernelSU";
+                } else if (output.contains("magisk")) {
+                    r.method = "Magisk";
+                } else {
+                    r.method = "Unknown su";
+                }
+
+                // Parse CapEff hex
+                String capEffHex = "";
+                for (String l : output.split("\n")) {
+                    if (l.startsWith("CapEff:")) {
+                        capEffHex = l.replace("CapEff:", "").trim();
+                        break;
+                    }
+                }
+                if (!capEffHex.isEmpty()) {
+                    try {
+                        long caps = Long.parseUnsignedLong(capEffHex, 16);
+                        // CAP_SYS_PTRACE = bit 19, CAP_SYS_MODULE = bit 16
+                        r.capPtrace = ((caps >> 19) & 1) == 1 ? "✓ Present" : "✗ Missing";
+                        r.capModule = ((caps >> 16) & 1) == 1 ? "✓ Present" : "✗ Missing";
+                    } catch (NumberFormatException e) {
+                        r.capPtrace = "Parse error";
+                        r.capModule = "Parse error";
+                    }
+                } else {
+                    r.capPtrace = "—";
+                    r.capModule = "—";
+                }
+
+                // SELinux context (last non-empty line)
+                r.selinux = "—";
+                for (String l : output.split("\n")) {
+                    if (l.startsWith("u:r:")) r.selinux = l.trim();
+                }
+            } else {
+                r.rootAvailable = false;
+                r.uid = "not root";
+                r.method = "su failed";
+                r.capPtrace = "—";
+                r.capModule = "—";
+                r.selinux = "—";
+            }
+        } catch (Exception e) {
+            r.rootAvailable = false;
+            r.uid = "probe failed";
+            r.method = e.getMessage() != null ? e.getMessage() : "exception";
+            r.capPtrace = "—";
+            r.capModule = "—";
+            r.selinux = "—";
+        }
+
+        // Check root_inject binary in assets cache
+        try {
+            File bin = new File(requireContext().getFilesDir(), "root_inject");
+            if (!bin.exists()) {
+                // Check assets dir
+                File assetsBin = new File(requireContext().getApplicationInfo().nativeLibraryDir
+                    .replace("lib", "assets"), "root_inject");
+                bin = assetsBin;
+            }
+            r.injectBin = bin.exists() ? "Found (" + bin.getAbsolutePath() + ")" : "Not extracted";
+        } catch (Exception e) {
+            r.injectBin = "—";
+        }
+
+        return r;
+    }
+
+    private void applyRootProbeResult(RootProbeResult r) {
+        if (!viewReady) return;
+        boolean confirmed = cbRootConfirmed != null && cbRootConfirmed.isChecked();
+        updateRootDot(confirmed && r.rootAvailable, r.rootAvailable || !confirmed);
+
+        if (tvRootStatusSub != null) {
+            if (!confirmed) {
+                tvRootStatusSub.setText("Tap to confirm");
+            } else if (r.rootAvailable) {
+                tvRootStatusSub.setText("Root detected — ready for injection");
+            } else {
+                tvRootStatusSub.setText("Root not detected — su returned non-root");
+            }
+        }
+
+        if (tvRootUid != null) tvRootUid.setText(r.uid != null ? r.uid : "—");
+        if (tvRootMethod != null) tvRootMethod.setText(r.method != null ? r.method : "—");
+        if (tvRootCapPtrace != null) {
+            tvRootCapPtrace.setText(r.capPtrace != null ? r.capPtrace : "—");
+            if (r.capPtrace != null) {
+                tvRootCapPtrace.setTextColor(requireContext().getColor(
+                    r.capPtrace.startsWith("✓")
+                        ? android.R.color.holo_green_light
+                        : android.R.color.holo_red_light));
+            }
+        }
+        if (tvRootCapModule != null) {
+            tvRootCapModule.setText(r.capModule != null ? r.capModule : "—");
+            if (r.capModule != null) {
+                tvRootCapModule.setTextColor(requireContext().getColor(
+                    r.capModule.startsWith("✓")
+                        ? android.R.color.holo_green_light
+                        : android.R.color.holo_red_light));
+            }
+        }
+        if (tvRootSelinux != null) tvRootSelinux.setText(r.selinux != null ? r.selinux : "—");
+        if (tvRootInjectBin != null) tvRootInjectBin.setText(r.injectBin != null ? r.injectBin : "—");
+    }
+
+    private void updateRootDot(boolean green, boolean checked) {
+        if (ivRootDot == null) return;
+        int drawable;
+        if (!checked) {
+            drawable = R.drawable.dot_grey;
+        } else if (green) {
+            drawable = R.drawable.dot_green;
+        } else {
+            drawable = R.drawable.dot_red;
+        }
+        ivRootDot.setImageResource(drawable);
     }
 
     // ═════════════════════════════════════════════════════════════
