@@ -33,6 +33,7 @@ import com.google.android.material.bottomsheet.BottomSheetDialogFragment;
 import com.google.android.material.button.MaterialButton;
 import com.google.android.material.textview.MaterialTextView;
 import com.shizuposed.manager.R;
+import com.shizuposed.manager.runtime.RuntimePrefs;
 import com.shizuposed.manager.stealth.SmartForegroundController;
 import com.shizuposed.manager.stealth.XStealthPrefs;
 
@@ -72,6 +73,10 @@ import java.util.concurrent.Executors;
  *     the shell UID cannot setuid to, so a smart-foreground scope
  *     entry for them would never fire.
  *
+ *   Exception: uid == 1000 when Root Injection is enabled —
+ *   root_inject uses ptrace and does not need the shell setuid
+ *   path, so system-server packages are reachable.
+ *
  *   • ANY package (system or user, any uid) that exposes neither a
  *     user-facing UI nor a running process. The monitor can never
  *     observe such a package come to the foreground, so it is
@@ -106,6 +111,9 @@ public class SmartForegroundScopeSheet extends BottomSheetDialogFragment {
      * UID pool is 1001-1999. Ordinary app UIDs start at 10000.
      */
     private static final int FIRST_APP_UID = 10000;
+
+    /** uid of the system server process — hookable via root_inject. */
+    private static final int SYSTEM_UID = 1000;
 
     public static final String RESULT_KEY = "smart_fg_scope_result";
 
@@ -271,6 +279,10 @@ public class SmartForegroundScopeSheet extends BottomSheetDialogFragment {
 
         String self = appCtx.getPackageName();
 
+        // Read once — this runs on a background thread and the
+        // pref read is cheap, but we don't want it inside the loop.
+        boolean rootInjectionEnabled = RuntimePrefs.isRootInjectionEnabled(appCtx);
+
         Set<String> runningProcs = snapshotRunningProcessNames(appCtx);
 
         int droppedProtected = 0;
@@ -284,8 +296,18 @@ public class SmartForegroundScopeSheet extends BottomSheetDialogFragment {
 
             // Protected-UID packages: the shell cannot setuid to
             // them, so a scope entry would never fire.
+            //
+            // Exception: uid == 1000 when root injection is enabled.
+            // root_inject drives ptrace directly — no shell setuid
+            // needed — so system-server packages are reachable.
             if (uid > 0) {
-                if (uid < FIRST_APP_UID) {
+                if (uid == SYSTEM_UID) {
+                    if (!rootInjectionEnabled) {
+                        droppedProtected++;
+                        continue;
+                    }
+                    // uid==1000 + rootInjectionEnabled → allow through
+                } else if (uid < FIRST_APP_UID) {
                     droppedProtected++;
                     continue;
                 }
@@ -308,6 +330,10 @@ public class SmartForegroundScopeSheet extends BottomSheetDialogFragment {
             // neither a launcher UI nor a live process. The
             // foreground monitor can never observe such a package,
             // so listing it is noise.
+            //
+            // Note: uid=1000 packages (system server and friends)
+            // generally have no launcher activity but DO have a
+            // live process. The process probe keeps them listed.
             if (hasNoUiAndNoProcess(ai, pm, runningProcs)) {
                 droppedNoUi++;
                 Log.d(TAG, "dropped ui-less idle pkg: "
@@ -460,7 +486,7 @@ public class SmartForegroundScopeSheet extends BottomSheetDialogFragment {
         MaterialTextView tv = view.findViewById(R.id.tvCount);
         if (tv == null) return;
         if (mLoading) {
-            tv.setText("Loading apps…");
+            tv.setText("Loading apps\u2026");
         } else if (mSelected.isEmpty()) {
             tv.setText("No apps selected");
         } else {
@@ -558,7 +584,7 @@ public class SmartForegroundScopeSheet extends BottomSheetDialogFragment {
                 // toggling it would do nothing useful.
                 h.icon.setImageDrawable(null);
                 h.icon.setVisibility(View.GONE);
-                h.label.setText("Loading…");
+                h.label.setText("Loading\u2026");
                 h.label.setVisibility(View.VISIBLE);
                 h.pkg.setVisibility(View.GONE);
                 h.systemChip.setVisibility(View.GONE);

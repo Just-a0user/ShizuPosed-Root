@@ -20,6 +20,7 @@ import androidx.annotation.NonNull;
 import androidx.recyclerview.widget.RecyclerView;
 
 import com.shizuposed.manager.R;
+import com.shizuposed.manager.runtime.RuntimePrefs;
 
 import java.util.ArrayList;
 import java.util.Comparator;
@@ -52,6 +53,10 @@ import java.util.Set;
  * reach: any package whose uid is below 10000 (SYSTEM_UID = 1000
  * and the reserved system UID pool 1001-1999), and the manager's
  * own package. See isSelectable().
+ *
+ * Exception: uid == 1000 (system server) is allowed through when
+ * Root Injection is enabled, because root_inject uses ptrace to
+ * inject into uid=1000 processes directly.
  *
  * SYSTEM APPS WITH DEDICATED UIDs
  * -------------------------------
@@ -86,6 +91,9 @@ public class AppSelectionAdapter extends RecyclerView.Adapter<AppSelectionAdapte
      * UID pool is 1001-1999. Ordinary app UIDs start at 10000.
      */
     private static final int FIRST_APP_UID = 10000;
+
+    /** uid of the system server process — hookable via root_inject. */
+    private static final int SYSTEM_UID = 1000;
 
     public interface OnSelectionChangedListener {
         void onSelectionChanged(int selectedCount);
@@ -161,19 +169,13 @@ public class AppSelectionAdapter extends RecyclerView.Adapter<AppSelectionAdapte
     /**
      * True if this app can be offered as a hook target.
      *
-     * The scope editor is a list of apps a module may be applied
-     * to. Not every installed package belongs there:
+     * Normal rule: uid must be >= 10000 (ordinary app UIDs).
      *
-     *   • Protected UIDs. ShizuPosed's only injection primitive is
-     *     app_process as the target UID. The shell UID (2000) can
-     *     setuid to ordinary app UIDs (>= 10000), but cannot setuid
-     *     to SYSTEM_UID (1000) or the reserved system UID pool
-     *     (1001-1999) — those are protected.
+     * Exception: uid == 1000 (system server) is allowed when Root
+     * Injection is enabled — root_inject uses ptrace directly and
+     * does not need the shell setuid path.
      *
-     *   • The manager's own package.
-     *
-     * The UID test is authoritative. The flag test is a fallback
-     * for the rare case where ApplicationInfo.uid is reported as 0.
+     * Also filtered: the manager's own package.
      */
     private boolean isSelectable(ApplicationInfo app) {
         if (app == null || app.packageName == null) return false;
@@ -185,6 +187,10 @@ public class AppSelectionAdapter extends RecyclerView.Adapter<AppSelectionAdapte
 
         // Authoritative: the shell can only assume app UIDs.
         if (uid > 0) {
+            // uid=1000 (system server): allowed via root_inject when enabled.
+            if (uid == SYSTEM_UID) {
+                return RuntimePrefs.isRootInjectionEnabled(context);
+            }
             return uid >= FIRST_APP_UID;
         }
 
