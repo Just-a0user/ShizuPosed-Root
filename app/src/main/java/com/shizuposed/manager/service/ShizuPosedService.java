@@ -25,6 +25,8 @@ import com.shizuposed.manager.ShizuPosedManagerApp;
 import com.shizuposed.manager.core.MarkerCache;
 import com.shizuposed.manager.core.ModuleLoader;
 import com.shizuposed.manager.core.ProcessMonitor;
+import com.shizuposed.manager.core.RootInjector;
+import com.shizuposed.manager.model.HookedProcess;
 import com.shizuposed.manager.model.ModuleInfo;
 import com.shizuposed.manager.runtime.RuntimePrefs;
 import com.shizuposed.manager.utils.FileUtils;
@@ -33,7 +35,6 @@ import com.shizuposed.manager.utils.ShellUtils;
 import com.shizuposed.manager.stealth.SmartForegroundController;
 import com.shizuposed.manager.stealth.XStealthPrefs;
 import com.shizuposed.manager.runtime.SyskuController;
-import com.shizuposed.manager.core.RootInjector;
 
 import java.io.BufferedReader;
 import java.io.File;
@@ -481,20 +482,6 @@ public class ShizuPosedService extends Service {
         });
     }
 
-    /**
-     * Compare an incoming action against the runtime-derived
-     * authorization action.
-     *
-     * The action string is derived from getPackageName() at call
-     * time (see ShizuPosedManagerApp.actionShizukuAuthorized()).
-     * After a cloak, the manager's package changes, so the
-     * comparison must be against the CURRENT package's action,
-     * not a compile-time constant. This helper centralizes that
-     * comparison and also accepts the legacy literal
-     * "com.shizuposed.manager.ACTION_SHIZUKU_AUTHORIZED" for the
-     * brief transition window where an old service instance is
-     * still running while the new manager dispatches.
-     */
     private boolean isAuthorizedAction(String action) {
         if (action == null) return false;
         ShizuPosedManagerApp app = ShizuPosedManagerApp.getInstance();
@@ -502,12 +489,6 @@ public class ShizuPosedService extends Service {
                 ShizuPosedManagerApp.actionShizukuAuthorized())) {
             return true;
         }
-        // Legacy literal: covers the cloak's install-and-switch
-        // window, where the old service instance has the old
-        // package name but the new manager (already installed)
-        // sends the new action. The legacy action is still
-        // recognized so the old service doesn't miss the
-        // authorization signal mid-transition.
         return action.equals(
             "com.shizuposed.manager.ACTION_SHIZUKU_AUTHORIZED");
     }
@@ -546,10 +527,6 @@ public class ShizuPosedService extends Service {
                 return START_NOT_STICKY;
             }
 
-            // The authorization action is handled BEFORE the
-            // switch, because its case label must be a
-            // compile-time constant and the value is now derived
-            // at runtime. Everything else stays in the switch.
             if (isAuthorizedAction(action)) {
                 logger.i("ACTION_SHIZUKU_AUTHORIZED received");
                 onShizukuAuthorized();
@@ -1027,7 +1004,7 @@ public class ShizuPosedService extends Service {
                 + "echo CLEARED";
 
             String cmd = ABS_SH + " -c '"
-                + script.replace("'", "'\\''") + "'";
+                + script.replace("'", "'\\''" ) + "'";
 
             ShellUtils.CommandResult r = shizukuHelper.executeCommand(cmd);
             if (r != null && r.isSuccess()
@@ -1118,11 +1095,6 @@ public class ShizuPosedService extends Service {
                     + "re-run this diagnostic.\n");
             }
 
-            // Derive the authority at runtime. On a cloaked
-            // install, the authority is <cloakedPackage>.status,
-            // not the canonical one. Print the actual current
-            // authority so the module author can copy it into
-            // their <queries> block.
             String authority = getStatusAuthority();
             sb.append("  Manifest <queries> check: not queryable from here.\n");
             sb.append("  → On Android 11+, the module must declare:\n");
@@ -1165,7 +1137,7 @@ public class ShizuPosedService extends Service {
                 + "echo CLEANED";
 
             String cmd = ABS_SH + " -c '"
-                + script.replace("'", "'\\''") + "'";
+                + script.replace("'", "'\\''" ) + "'";
 
             ShellUtils.CommandResult r = shizukuHelper.executeCommand(cmd);
             if (r != null && r.isSuccess()
@@ -1630,7 +1602,7 @@ public class ShizuPosedService extends Service {
                 + "fi";
 
             ShellUtils.CommandResult r = shizukuHelper.executeCommand(
-                ABS_SH + " -c '" + script.replace("'", "'\\''") + "'");
+                ABS_SH + " -c '" + script.replace("'", "'\\''" ) + "'");
 
             if (r == null || !r.isSuccess() || r.getStdoutString() == null) {
                 logger.d("isSyskuGateLive: stat failed — treating gate as absent");
@@ -1866,7 +1838,7 @@ public class ShizuPosedService extends Service {
             String script = "cat \"" + path
                 + "\" 2>/dev/null | sha256sum | awk '{print $1}'";
             ShellUtils.CommandResult r = shizukuHelper.executeCommand(
-                ABS_SH + " -c '" + script.replace("'", "'\\''") + "'");
+                ABS_SH + " -c '" + script.replace("'", "'\\''" ) + "'");
             if (r == null || !r.isSuccess()) return null;
             String out = r.getStdoutString();
             if (out == null) return null;
@@ -2132,7 +2104,7 @@ public class ShizuPosedService extends Service {
 
             ShellUtils.CommandResult r = shizukuHelper.executeCommand(
                 ABS_SH + " -c '"
-                + script.replace("'", "'\\''") + "'");
+                + script.replace("'", "'\\''" ) + "'");
 
             return r != null && r.isSuccess()
                 && r.getStdoutString() != null
@@ -2159,7 +2131,7 @@ public class ShizuPosedService extends Service {
                 + "&& echo FOUND || true";
 
             ShellUtils.CommandResult r = shizukuHelper.executeCommand(
-                ABS_SH + " -c '" + script.replace("'", "'\\''") + "'");
+                ABS_SH + " -c '" + script.replace("'", "'\\''" ) + "'");
 
             if (r != null && r.getStdoutString() != null
                     && r.getStdoutString().contains("FOUND")) {
@@ -2187,7 +2159,7 @@ public class ShizuPosedService extends Service {
                 + "echo NOT_FOUND";
 
             ShellUtils.CommandResult r = shizukuHelper.executeCommand(
-                ABS_SH + " -c '" + script.replace("'", "'\\''") + "'");
+                ABS_SH + " -c '" + script.replace("'", "'\\''" ) + "'");
 
             if (r != null && r.getStdoutString() != null) {
                 String out = r.getStdoutString();
@@ -2217,7 +2189,7 @@ public class ShizuPosedService extends Service {
                 + "echo NOT_FOUND";
 
             ShellUtils.CommandResult r = shizukuHelper.executeCommand(
-                ABS_SH + " -c '" + script.replace("'", "'\\''") + "'");
+                ABS_SH + " -c '" + script.replace("'", "'\\''" ) + "'");
 
             if (r != null && r.getStdoutString() != null) {
                 return r.getStdoutString().contains("FOUND");
@@ -2243,7 +2215,7 @@ public class ShizuPosedService extends Service {
 
             ShellUtils.CommandResult r = shizukuHelper.executeCommand(
                 ABS_SH + " -c '"
-                + script.replace("'", "'\\''") + "'");
+                + script.replace("'", "'\\''" ) + "'");
 
             if (r == null || r.getStdoutString() == null) return 0;
             String out = r.getStdoutString().trim();
@@ -2411,11 +2383,6 @@ public class ShizuPosedService extends Service {
 
             String spawnPrefix = buildSpawnPrefix();
 
-            // Preserve the inherited BOOTCLASSPATH; only fall back to
-            // parsing the classpath protobufs when the shell has none.
-            // Mirror the result to DEX2OATBOOTCLASSPATH so both ART and
-            // dex2oat see a valid boot classpath. Unset CLASSPATH only
-            // (it would shadow the dex path).
             String inner =
                 "unset CLASSPATH; "
                 + "if [ -z \"$BOOTCLASSPATH\" ]; then "
@@ -2448,7 +2415,7 @@ public class ShizuPosedService extends Service {
                 + ">/dev/null 2>&1 < /dev/null &";
 
             String cmd = ABS_SH + " -c '"
-                + inner.replace("'", "'\\''") + "'";
+                + inner.replace("'", "'\\''" ) + "'";
 
             logger.i("Launching " + packageName + " under ShizuPosed"
                 + " (openUi=" + openUi
@@ -2533,12 +2500,6 @@ public class ShizuPosedService extends Service {
                     + "bootstrap output.");
             }
 
-            // Spawn-only path: only report success when we actually
-            // have evidence the child survived the bootstrap window
-            // (marker present OR process still alive after the wait).
-            // Previously we unconditionally logged "hooks installed"
-            // here even when the child aborted (e.g. the
-            // BOOTCLASSPATH SIGABRT), which masked real failures.
             if (!openUi) {
                 if (!markerSeen && !processSeen) {
                     logger.w("Spawn-only launch for " + packageName
@@ -2725,34 +2686,11 @@ public class ShizuPosedService extends Service {
         }
     }
 
-    /**
-     * injectProcessViaRoot
-     *
-     * Root ptrace injection path for uid=1000 (system-UID) processes.
-     * Called by ProcessMonitor when RuntimePrefs.isRootInjectionEnabled()
-     * is true and the target process has uid==1000.
-     *
-     * Flow:
-     *   1. Filter modules scoped to this package.
-     *   2. ensurePayloadReady() — stages dex + native libs into shell base dir.
-     *   3. Stage root_inject binary via RootInjector.
-     *   4. Call RootInjector.inject(pid, soPath, "xposed_init") on the
-     *      launchExecutor background thread.
-     *   5. Log the result. Exit code 2 → SELinux blocked the cross-domain dlopen.
-     *
-     * SELinux note: if exit code 2 is returned, the u:r:shell:s0 → system_app
-     * domain dlopen is blocked. This is a device-side policy issue; it must
-     * be tested live before assuming success.
-     *
-     * Knox constraint: no /system writes, no boot.img changes. This path
-     * is data-only and session-only — safe.
-     */
     public void injectProcessViaRoot(String packageName, int pid, int uid,
                                      List<ModuleInfo> modules) {
         if (packageName == null || packageName.isEmpty()) return;
         if (modules == null || modules.isEmpty()) return;
 
-        // Filter to modules that actually scope this package
         List<ModuleInfo> scoped = new java.util.ArrayList<>();
         for (ModuleInfo m : modules) {
             if (m != null && m.enabled && m.isAppHooked(packageName)) {
@@ -2775,7 +2713,6 @@ public class ShizuPosedService extends Service {
         }
 
         final String base = resolveShellBaseDir();
-        // libshizuposed.so is deployed by ensurePayloadReady into the libs subdir
         final String soPath = base + "/libs/libshizuposed.so";
 
         if (logger != null) {
@@ -2792,7 +2729,6 @@ public class ShizuPosedService extends Service {
                         logger.i("injectProcessViaRoot: SUCCESS for " + packageName
                             + " (pid=" + pid + ")");
                     }
-                    // Track as hooked
                     HookedProcess hp = new HookedProcess();
                     hp.setProcessName(packageName);
                     hp.setPid(pid);
@@ -2865,7 +2801,7 @@ public class ShizuPosedService extends Service {
             String check = "test -s \"" + marker
                 + "\" && echo YES || echo NO";
             ShellUtils.CommandResult r = shizukuHelper.executeCommand(
-                ABS_SH + " -c '" + check.replace("'", "'\\''") + "'");
+                ABS_SH + " -c '" + check.replace("'", "'\\''" ) + "'");
             return r != null && r.isSuccess()
                 && r.getStdoutString() != null
                 && r.getStdoutString().contains("YES");
@@ -2878,24 +2814,6 @@ public class ShizuPosedService extends Service {
         }
     }
 
-    /**
-     * Return this install's status provider authority.
-     *
-     * Derived from getPackageName() at call time, NOT from a
-     * hardcoded literal. After a cloak, the manifest's
-     * ModuleStatusProvider authority is rewritten to
-     * <cloakedPackage>.status by ManagerCloak, so the runtime
-     * lookup must reflect the current package.
-     *
-     * Order:
-     *   1. PackageManager lookup of this package's providers —
-     *      authoritative, since it reads the *installed* manifest.
-     *   2. getPackageName() + ".status" — fallback if the
-     *      provider lookup fails (e.g. before the package is
-     *      fully registered).
-     *   3. The canonical literal — ONLY as a last resort, never
-     *      as the steady-state answer.
-     */
     private String getStatusAuthority() {
         try {
             android.content.pm.PackageInfo info = getPackageManager()
@@ -2915,7 +2833,6 @@ public class ShizuPosedService extends Service {
                     + t.getMessage());
             }
         }
-        // Fallback: derive from the current package name.
         String pkg = getPackageName();
         if (pkg != null && !pkg.isEmpty()) {
             return pkg + ".status";
