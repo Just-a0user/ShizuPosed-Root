@@ -102,7 +102,9 @@ public class ModuleInfo implements Serializable {
     }
 
     public boolean hasXposedInit() {
-        return hasXposedInit && xposedInit != null && !xposedInit.isEmpty();
+        // hasXposedInit boolean may not be set for modules using META-INF/xposed/java_init.list
+        // (libxposed API 100+). Check the string directly so those modules load correctly.
+        return xposedInit != null && !xposedInit.isEmpty();
     }
 
     public boolean hasNativeInit() {
