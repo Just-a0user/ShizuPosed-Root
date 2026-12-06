@@ -253,9 +253,39 @@ public class ProcessMonitor {
                             ModuleLoader.getInstance(context).getEnabledModules();
                         if (!modules.isEmpty()) {
                             if (info.uid == 1000 && RuntimePrefs.isRootInjectionEnabled(context)) {
-                                // system-UID process — route through ptrace root injector
-                                injectionService.injectProcessViaRoot(
-                                    info.packageName, pid, info.uid, modules);
+                                // system-UID process — route through ptrace root injector.
+                                // If the process is still initializing ("<pre-initialized>"),
+                                // poll /proc/<pid>/cmdline until it resolves or the process dies.
+                                if ("<pre-initialized>".equals(info.packageName)) {
+                                    final int watchPid = pid;
+                                    final List<ModuleInfo> watchModules = modules;
+                                    Thread watcher = new Thread(() -> {
+                                        String resolved = null;
+                                        for (int i = 0; i < 30; i++) { // 30 × 100ms = 3s
+                                            try { Thread.sleep(100); } catch (InterruptedException ie) { return; }
+                                            if (!new java.io.File("/proc/" + watchPid).exists()) return;
+                                            String raw2 = readFile(new java.io.File("/proc/" + watchPid + "/cmdline"));
+                                            String pkg2 = parsePackageName(raw2);
+                                            if (pkg2 != null && !pkg2.equals("<pre-initialized>") && !pkg2.isEmpty()) {
+                                                resolved = pkg2;
+                                                break;
+                                            }
+                                        }
+                                        if (resolved == null) return;
+                                        final String finalPkg = resolved;
+                                        logger.d("pre-initialized pid=" + watchPid + " resolved to " + finalPkg);
+                                        try {
+                                            injectionService.injectProcessViaRoot(finalPkg, watchPid, 1000, watchModules);
+                                        } catch (Throwable t2) {
+                                            logger.w("injectProcessViaRoot (resolved) failed: " + t2.getMessage());
+                                        }
+                                    }, "pre-init-watcher-" + pid);
+                                    watcher.setDaemon(true);
+                                    watcher.start();
+                                } else {
+                                    injectionService.injectProcessViaRoot(
+                                        info.packageName, pid, info.uid, modules);
+                                }
                             } else {
                                 injectionService.injectProcess(
                                     info.packageName, pid, info.uid, modules);
