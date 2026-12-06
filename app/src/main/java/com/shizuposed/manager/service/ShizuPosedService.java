@@ -330,7 +330,7 @@ public class ShizuPosedService extends Service {
                     r.isSuccess(),
                     r.getStdoutString() != null ? r.getStdoutString() : "",
                     r.getStderrString() != null ? r.getStderrString() : "",
-                    r.getExitCode());
+                    r.exitCode);
             } catch (Throwable t) {
                 return new RootInjector.CommandRunner.Result(
                     false, "", t.getMessage() != null ? t.getMessage() : "threw", -1);
