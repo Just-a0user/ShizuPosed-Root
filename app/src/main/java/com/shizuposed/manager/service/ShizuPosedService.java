@@ -1445,6 +1445,40 @@ public class ShizuPosedService extends Service {
         // the ordering is guaranteed.
         writeHandoffFile(base);
 
+        // The injected payload (XposedHook) runs inside the target uid=1000 process and
+        // reads module JSONs from the shell dir. The push step writes cachedDexPath pointing
+        // to the shell's internal data dir (/data/user/0/com.android.shell/…), which SELinux
+        // blocks from uid=1000 (platform_app domain). Re-patch every scoped module's JSON in
+        // the shell dir so cachedDexPath points to the external-storage path, which is
+        // world-readable and accessible from any domain.
+        File externalCache = getExternalFilesDir(null);
+        if (externalCache != null) {
+            String extBase = externalCache.getAbsolutePath() + "/.syscall_cache";
+            String shellModulesDir = base + "/" + SUB_DIR_MODULES;
+            for (ModuleInfo m : scoped) {
+                String extDex = extBase + "/" + m.packageName + ".dex";
+                if (!new File(extDex).exists()) {
+                    if (logger != null) logger.w("injectProcessViaRoot: ext dex missing for "
+                        + m.packageName + " at " + extDex + " — skipping patch");
+                    continue;
+                }
+                String dstJson = shellModulesDir + "/" + m.packageName + ".json";
+                // Replace cachedDexPath in the shell dir JSON with the world-readable ext path
+                String sedCmd = "sed -i 's|\"cachedDexPath\":\"[^\"]*\"|\"cachedDexPath\":\"" + extDex + "\"|g' \"" + dstJson + "\"";
+                ShellUtils.CommandResult sr = shizukuHelper.executeCommand(ABS_SH + " -c '" + sedCmd.replace("'", "'\\''") + "'");
+                if (logger != null) {
+                    if (sr != null && sr.isSuccess()) {
+                        logger.i("injectProcessViaRoot: patched dexPath for " + m.packageName + " → " + extDex);
+                    } else {
+                        logger.w("injectProcessViaRoot: dexPath patch failed for " + m.packageName
+                            + (sr != null ? ": " + sr.getStderrString() : ""));
+                    }
+                }
+            }
+        } else {
+            if (logger != null) logger.w("injectProcessViaRoot: no external storage — dex may be SELinux-blocked in target process");
+        }
+
         if (logger != null) logger.i("injectProcessViaRoot: injecting " + packageName + " (pid=" + pid + ", uid=" + uid + ") via ptrace root path");
         launchExecutor.execute(() -> {
             try {
