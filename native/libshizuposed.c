@@ -230,15 +230,89 @@ static void *xposed_init_thread(void *unused) {
         }
     }
 
-    /* Find XposedHook.main(String[]) */
-    jclass hookClass = (*env)->FindClass(
-        env, "com/shizuposed/manager/core/XposedHook");
-    if (hookClass == NULL) {
-        (*env)->ExceptionClear(env);
-        ALOGE("xposed_init: XposedHook class not found — "
-              "is XposedHook.dex loaded in this process?");
-        (*g_jvm)->DetachCurrentThread(g_jvm);
-        return NULL;
+    /* Load XposedHook.dex into the target process via DexClassLoader.
+     * In the ptrace injection path the dex is NOT on the classpath, so
+     * FindClass alone will return NULL. We must load it explicitly first. */
+    jclass hookClass = NULL;
+    {
+        char dex_path[512];
+        char opt_dir[512];
+        snprintf(dex_path, sizeof(dex_path), "%s/XposedHook.dex", shell_base);
+        snprintf(opt_dir,  sizeof(opt_dir),  "%s/libs",           shell_base);
+
+        ALOGI("xposed_init: loading dex from %s", dex_path);
+
+        jclass dexLoaderClass = (*env)->FindClass(
+            env, "dalvik/system/DexClassLoader");
+        if (dexLoaderClass == NULL) {
+            (*env)->ExceptionClear(env);
+            ALOGE("xposed_init: DexClassLoader class not found");
+            (*g_jvm)->DetachCurrentThread(g_jvm);
+            return NULL;
+        }
+
+        jmethodID dexCtor = (*env)->GetMethodID(
+            env, dexLoaderClass, "<init>",
+            "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/ClassLoader;)V");
+        if (dexCtor == NULL) {
+            (*env)->ExceptionClear(env);
+            ALOGE("xposed_init: DexClassLoader.<init> not found");
+            (*g_jvm)->DetachCurrentThread(g_jvm);
+            return NULL;
+        }
+
+        /* Use the system classloader as parent so Android framework classes resolve */
+        jclass classLoaderClass = (*env)->FindClass(env, "java/lang/ClassLoader");
+        jmethodID getSysLoader = (*env)->GetStaticMethodID(
+            env, classLoaderClass, "getSystemClassLoader", "()Ljava/lang/ClassLoader;");
+        jobject sysLoader = (*env)->CallStaticObjectMethod(
+            env, classLoaderClass, getSysLoader);
+
+        jstring jDexPath = (*env)->NewStringUTF(env, dex_path);
+        jstring jOptDir  = (*env)->NewStringUTF(env, opt_dir);
+        jobject dexLoader = (*env)->NewObject(
+            env, dexLoaderClass, dexCtor,
+            jDexPath, jOptDir, NULL, sysLoader);
+        (*env)->DeleteLocalRef(env, jDexPath);
+        (*env)->DeleteLocalRef(env, jOptDir);
+
+        if ((*env)->ExceptionCheck(env)) {
+            (*env)->ExceptionDescribe(env);
+            (*env)->ExceptionClear(env);
+            ALOGE("xposed_init: DexClassLoader constructor threw");
+            (*g_jvm)->DetachCurrentThread(g_jvm);
+            return NULL;
+        }
+        if (dexLoader == NULL) {
+            ALOGE("xposed_init: DexClassLoader is null");
+            (*g_jvm)->DetachCurrentThread(g_jvm);
+            return NULL;
+        }
+
+        /* Use classLoader.loadClass("com.shizuposed.manager.core.XposedHook") */
+        jmethodID loadClass = (*env)->GetMethodID(
+            env, dexLoaderClass, "loadClass",
+            "(Ljava/lang/String;)Ljava/lang/Class;");
+        jstring jClassName = (*env)->NewStringUTF(
+            env, "com.shizuposed.manager.core.XposedHook");
+        hookClass = (jclass)(*env)->CallObjectMethod(
+            env, dexLoader, loadClass, jClassName);
+        (*env)->DeleteLocalRef(env, jClassName);
+        (*env)->DeleteLocalRef(env, dexLoader);
+
+        if ((*env)->ExceptionCheck(env)) {
+            (*env)->ExceptionDescribe(env);
+            (*env)->ExceptionClear(env);
+            ALOGE("xposed_init: loadClass(XposedHook) threw");
+            (*g_jvm)->DetachCurrentThread(g_jvm);
+            return NULL;
+        }
+        if (hookClass == NULL) {
+            ALOGE("xposed_init: XposedHook class not found in dex");
+            (*g_jvm)->DetachCurrentThread(g_jvm);
+            return NULL;
+        }
+        ALOGI("xposed_init: XposedHook class loaded from dex");
     }
 
     jmethodID mainMethod = (*env)->GetStaticMethodID(
@@ -268,8 +342,12 @@ static void *xposed_init_thread(void *unused) {
     (*env)->SetObjectArrayElement(env, jargs, 1, jpid);
     (*env)->DeleteLocalRef(env, jpid);
 
-    /* uid=0: tells XposedHook to skip uid-switch and use post-app mode */
-    jstring juid = (*env)->NewStringUTF(env, "0");
+    /* Pass the real target uid so XposedHook enters bootstrap mode for
+     * uid=1000 system processes (Dressroom, SystemUI). uid=0 forces
+     * post-app mode which misses the already-running Application. */
+    char uid_str[32];
+    snprintf(uid_str, sizeof(uid_str), "%d", (int) getuid());
+    jstring juid = (*env)->NewStringUTF(env, uid_str);
     (*env)->SetObjectArrayElement(env, jargs, 2, juid);
     (*env)->DeleteLocalRef(env, juid);
 
