@@ -312,14 +312,15 @@ public class SettingsFragment extends Fragment {
             swRootInjection.setEnabled(false);
             swRootInjection.setAlpha(0.4f);
             new Thread(() -> {
-                boolean rootOk = com.shizuposed.manager.utils.ShellUtils.isRootAvailable();
+                boolean probeOk = com.shizuposed.manager.utils.ShellUtils.isRootAvailable();
                 if (!isAdded()) return;
+                boolean confirmed = RuntimePrefs.isRootConfirmedByUser(requireContext());
+                boolean rootOk = probeOk || confirmed;
                 requireActivity().runOnUiThread(() -> {
                     if (swRootInjection == null) return;
                     swRootInjection.setEnabled(rootOk);
                     swRootInjection.setAlpha(rootOk ? 1.0f : 0.4f);
                     if (!rootOk) {
-                        // Root not available — force off and persist
                         swRootInjection.setOnCheckedChangeListener(null);
                         swRootInjection.setChecked(false);
                         RuntimePrefs.setRootInjectionEnabled(requireContext(), false);
