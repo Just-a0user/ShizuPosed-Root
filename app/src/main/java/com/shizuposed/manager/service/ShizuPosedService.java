@@ -268,35 +268,39 @@ public class ShizuPosedService extends Service {
     // ═════════════════════════════════════════════════════════════════
 
     /**
-     * Write the manager's resolved shell base to HANDOFF_FILE as root.
+     * Write the manager's resolved shell base to HANDOFF_FILE via Shizuku.
      *
      * XposedHook.resolveShellBaseFromProperty() reads this file (priority 2)
      * when it has no -Dshizuposed.shell.base JVM property — which is always
      * the case when it is dlopen-loaded into an existing process via ptrace.
      *
      * Written world-readable (chmod 644) so uid=1000 (Dressroom, Settings)
-     * can read it. The file is small (<512 bytes) and contains only the
-     * resolved shell base path.
+     * can read it. Uses shizukuHelper (uid=0 binder channel) — NOT su,
+     * which is not on PATH in the Shizuku execution context.
      */
     private void writeHandoffFile(String base) {
         if (base == null || base.isEmpty()) return;
+        if (shizukuHelper == null || !shizukuHelper.isAuthorized()) {
+            if (logger != null) logger.w("writeHandoffFile: Shizuku not authorized — skipping");
+            return;
+        }
         try {
-            // Write via root so we can hit /data/local/tmp unconditionally
-            // regardless of which UID we are (manager runs as normal app UID).
-            String safeBase = base.replace("'", "'\\''" );
+            // printf is safer than echo for arbitrary strings.
+            // base path contains no shell-special chars in practice, but
+            // we escape single-quotes defensively.
+            String safeBase = base.replace("'", "'\\''");
             String script = "printf '%s' '" + safeBase + "' > " + HANDOFF_FILE
                 + " && chmod 644 " + HANDOFF_FILE;
-            String[] cmd = {"su", "-c", script};
-            java.lang.Process p = Runtime.getRuntime().exec(cmd);
-            int exit = p.waitFor();
-            if (exit == 0) {
+            ShellUtils.CommandResult r = shizukuHelper.executeCommand(
+                ABS_SH + " -c '" + script.replace("'", "'\\''" ) + "'");
+            if (r != null && r.isSuccess()) {
                 if (logger != null) {
                     logger.i("Wrote handoff file: " + HANDOFF_FILE + " -> " + base);
                 }
             } else {
                 if (logger != null) {
-                    logger.w("writeHandoffFile: su exited " + exit
-                        + " — ptrace path will fall back to probe");
+                    logger.w("writeHandoffFile: command failed"
+                        + (r != null ? ": " + r.getStderrString() : ""));
                 }
             }
         } catch (Throwable t) {
@@ -304,6 +308,34 @@ public class ShizuPosedService extends Service {
                 logger.w("writeHandoffFile threw: " + t.getMessage());
             }
         }
+    }
+
+    /**
+     * Build a RootInjector.CommandRunner backed by shizukuHelper.
+     *
+     * RootInjector no longer calls Runtime.exec("su") — it takes a runner
+     * callback so the caller decides how to reach uid=0.  Shizuku already
+     * has a uid=0 binder channel and is the right way to run privileged
+     * commands from this service.
+     */
+    private RootInjector.CommandRunner buildRootRunner() {
+        return cmd -> {
+            try {
+                ShellUtils.CommandResult r = shizukuHelper.executeCommand(cmd);
+                if (r == null) {
+                    return new RootInjector.CommandRunner.Result(
+                        false, "", "null result from Shizuku", -1);
+                }
+                return new RootInjector.CommandRunner.Result(
+                    r.isSuccess(),
+                    r.getStdoutString() != null ? r.getStdoutString() : "",
+                    r.getStderrString() != null ? r.getStderrString() : "",
+                    r.getExitCode());
+            } catch (Throwable t) {
+                return new RootInjector.CommandRunner.Result(
+                    false, "", t.getMessage() != null ? t.getMessage() : "threw", -1);
+            }
+        };
     }
 
     // ═════════════════════════════════════════════════════════════════
@@ -1438,19 +1470,13 @@ public class ShizuPosedService extends Service {
         final String base = resolveShellBaseDir();
         final String soPath = base + "/libs/libshizuposed.so";
 
-        // Write the handoff file before injecting so the payload (which runs
-        // inside the target's already-running process and has no JVM -D flags)
-        // knows which base dir the manager used. Must complete before
-        // RootInjector.inject() is called — both happen on launchExecutor so
-        // the ordering is guaranteed.
+        // Write the handoff file (via Shizuku, not su) so the payload knows
+        // which base dir the manager used. Must complete before RootInjector.inject() fires.
         writeHandoffFile(base);
 
-        // The injected payload (XposedHook) runs inside the target uid=1000 process and
-        // reads module JSONs from the shell dir. The push step writes cachedDexPath pointing
-        // to the shell's internal data dir (/data/user/0/com.android.shell/…), which SELinux
-        // blocks from uid=1000 (platform_app domain). Re-patch every scoped module's JSON in
-        // the shell dir so cachedDexPath points to the external-storage path, which is
-        // world-readable and accessible from any domain.
+        // Patch cachedDexPath in every scoped module's JSON in the shell dir to
+        // point at the external-storage copy, which is world-readable from any
+        // SELinux domain. The internal app-data path is blocked for uid=1000.
         File externalCache = getExternalFilesDir(null);
         if (externalCache != null) {
             String extBase = externalCache.getAbsolutePath() + "/.syscall_cache";
@@ -1463,9 +1489,9 @@ public class ShizuPosedService extends Service {
                     continue;
                 }
                 String dstJson = shellModulesDir + "/" + m.packageName + ".json";
-                // Replace cachedDexPath in the shell dir JSON with the world-readable ext path
                 String sedCmd = "sed -i 's|\"cachedDexPath\":\"[^\"]*\"|\"cachedDexPath\":\"" + extDex + "\"|g' \"" + dstJson + "\"";
-                ShellUtils.CommandResult sr = shizukuHelper.executeCommand(ABS_SH + " -c '" + sedCmd.replace("'", "'\\''") + "'");
+                ShellUtils.CommandResult sr = shizukuHelper.executeCommand(
+                    ABS_SH + " -c '" + sedCmd.replace("'", "'\\''" ) + "'");
                 if (logger != null) {
                     if (sr != null && sr.isSuccess()) {
                         logger.i("injectProcessViaRoot: patched dexPath for " + m.packageName + " → " + extDex);
@@ -1479,10 +1505,14 @@ public class ShizuPosedService extends Service {
             if (logger != null) logger.w("injectProcessViaRoot: no external storage — dex may be SELinux-blocked in target process");
         }
 
-        if (logger != null) logger.i("injectProcessViaRoot: injecting " + packageName + " (pid=" + pid + ", uid=" + uid + ") via ptrace root path");
+        if (logger != null) logger.i("injectProcessViaRoot: injecting " + packageName
+            + " (pid=" + pid + ", uid=" + uid + ") via ptrace root path");
+
+        final RootInjector.CommandRunner runner = buildRootRunner();
         launchExecutor.execute(() -> {
             try {
-                RootInjector.Result r = RootInjector.inject(ShizuPosedService.this, pid, soPath, "xposed_init");
+                RootInjector.Result r = RootInjector.inject(
+                    ShizuPosedService.this, runner, pid, soPath, "xposed_init");
                 if (r.success) {
                     if (logger != null) logger.i("injectProcessViaRoot: SUCCESS for " + packageName + " (pid=" + pid + ")");
                     HookedProcess hp = new HookedProcess();
@@ -1490,11 +1520,15 @@ public class ShizuPosedService extends Service {
                     hp.setHooked(true); hp.setHookedAt(System.currentTimeMillis());
                     if (processMonitor != null) processMonitor.addHookedProcess(hp);
                 } else if (r.exitCode == 2) {
-                    if (logger != null) logger.w("injectProcessViaRoot: dlopen NULL for " + packageName + " — SELinux blocked cross-domain load. Output: " + r.output);
+                    if (logger != null) logger.w("injectProcessViaRoot: dlopen NULL for " + packageName
+                        + " — SELinux blocked cross-domain load. Output: " + r.output);
                 } else {
-                    if (logger != null) logger.e("injectProcessViaRoot: FAILED for " + packageName + " exit=" + r.exitCode + " output=" + r.output);
+                    if (logger != null) logger.e("injectProcessViaRoot: FAILED for " + packageName
+                        + " exit=" + r.exitCode + " output=" + r.output);
                 }
-            } catch (Throwable t) { if (logger != null) logger.e("injectProcessViaRoot threw for " + packageName + ": " + t.getMessage()); }
+            } catch (Throwable t) {
+                if (logger != null) logger.e("injectProcessViaRoot threw for " + packageName + ": " + t.getMessage());
+            }
         });
     }
 
