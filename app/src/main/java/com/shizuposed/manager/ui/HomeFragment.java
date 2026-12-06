@@ -262,10 +262,12 @@ public class HomeFragment extends Fragment {
         cbRootConfirmed.setChecked(confirmed);
         updateRootDot(confirmed, false); // don't probe yet — wait for async
 
-        // Checkbox toggle — save and re-probe
+        // Checkbox toggle — save, unlock features, and re-probe for status display
         cbRootConfirmed.setOnCheckedChangeListener((btn, checked) -> {
             RuntimePrefs.setRootConfirmedByUser(ctx, checked);
+            RuntimePrefs.setRootInjectionEnabled(ctx, checked); // unlock root features immediately
             if (checked) {
+                if (tvRootStatusSub != null) tvRootStatusSub.setText("Root features unlocked — probing…");
                 probeRootAsync();
             } else {
                 updateRootDot(false, false);

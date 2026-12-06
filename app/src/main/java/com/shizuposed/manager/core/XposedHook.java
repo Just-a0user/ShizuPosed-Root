@@ -1930,6 +1930,23 @@ public class XposedHook {
                 }
             }
 
+            // Fall back to recommendedApps (from scope.list) when hookedApps was
+            // never populated by the user via the scope picker. This covers modules
+            // installed before the auto-seed fix and avoids requiring a reinstall.
+            if (i.hookedApps.isEmpty()) {
+                JSONArray recommended = o.optJSONArray("recommendedApps");
+                if (recommended != null) {
+                    for (int k = 0; k < recommended.length(); k++) {
+                        String a = recommended.optString(k, null);
+                        if (a != null && !a.isEmpty()) i.hookedApps.add(a);
+                    }
+                    if (!i.hookedApps.isEmpty()) {
+                        log("parseModule: seeded hookedApps from recommendedApps for "
+                            + i.packageName + " (" + i.hookedApps.size() + " pkg(s))");
+                    }
+                }
+            }
+
             if (i.packageName == null || i.packageName.isEmpty()) return null;
             return i;
         } catch (Throwable t) {

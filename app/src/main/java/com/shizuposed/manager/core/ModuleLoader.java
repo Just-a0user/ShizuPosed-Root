@@ -449,6 +449,17 @@ public class ModuleLoader {
                 module.recommendedApps = new HashSet<>();
             }
 
+            // Auto-seed hookedApps from recommendedApps (scope.list) if the user
+            // has never manually configured scope. This ensures modules with a
+            // declared scope.list are active immediately after install without
+            // requiring the user to open the scope picker.
+            if ((module.hookedApps == null || module.hookedApps.isEmpty())
+                    && !module.recommendedApps.isEmpty()) {
+                module.hookedApps = new HashSet<>(module.recommendedApps);
+                logger.i("installModule: seeded hookedApps from scope.list for "
+                    + module.packageName + " (" + module.hookedApps.size() + " pkg(s))");
+            }
+
             module.lastUpdated = System.currentTimeMillis();
 
             File moduleFile = new File(moduleDir, module.packageName + ".json");
