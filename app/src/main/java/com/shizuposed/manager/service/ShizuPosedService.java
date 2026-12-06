@@ -1470,14 +1470,43 @@ public class ShizuPosedService extends Service {
         final String base = resolveShellBaseDir();
         final String soPath = base + "/libs/libshizuposed.so";
 
-        // Write the handoff file (via Shizuku, not su) so the payload knows
-        // which base dir the manager used. Must complete before RootInjector.inject() fires.
-        writeHandoffFile(base);
+        // For uid=1000 targets (platform_app domain): the shell's private dir is
+        // inaccessible to uid=1000. Mirror everything the native xposed_init_thread
+        // needs into /data/local/tmp/shizuposed which is world-accessible (rwxrwxrwx).
+        // Write that path into the handoff file so the native code reads XposedHook.dex
+        // and writes xposed.log / hooked/ markers from a path uid=1000 can reach.
+        final String handoffBase;
+        if (uid == 1000) {
+            String tmpBase = SHELL_BASE_CANDIDATES[1]; // /data/local/tmp/shizuposed
+            String setupCmd = ABS_SH + " -c 'mkdir -p " + tmpBase + "/libs " + tmpBase + "/modules " + tmpBase + "/hooked"
+                + " && chmod -R 777 " + tmpBase
+                + " && cp \"" + base + "/" + DEX_NAME + "\" \"" + tmpBase + "/" + DEX_NAME + "\""
+                + " && chmod 644 \"" + tmpBase + "/" + DEX_NAME + "\""
+                + " && cp " + base + "/libs/*.so " + tmpBase + "/libs/ 2>/dev/null"
+                + " && chmod 644 " + tmpBase + "/libs/*.so 2>/dev/null"
+                + " && echo OK'";
+            ShellUtils.CommandResult mr = shizukuHelper.executeCommand(setupCmd);
+            if (mr != null && mr.isSuccess() && mr.getStdoutString().contains("OK")) {
+                if (logger != null) logger.i("injectProcessViaRoot: mirrored payload to " + tmpBase + " for uid=1000 target");
+                handoffBase = tmpBase;
+            } else {
+                if (logger != null) logger.w("injectProcessViaRoot: mirror to tmpBase failed ("
+                    + (mr != null ? mr.getStderrString() : "null") + "), falling back to " + base);
+                handoffBase = base;
+            }
+        } else {
+            handoffBase = base;
+        }
 
-        // Patch cachedDexPath in every scoped module's JSON in the shell dir to
-        // point at the external-storage copy, which is world-readable from any
-        // SELinux domain. The internal app-data path is blocked for uid=1000.
+        // Write the handoff file (via Shizuku, not su) so xposed_init_thread knows
+        // which base dir to load XposedHook.dex from.  Must complete before inject().
+        writeHandoffFile(handoffBase);
+
+        // Copy module JSONs into the mirrored dir and patch cachedDexPath to external
+        // storage (world-readable) so XposedHook.loadModuleHooks() can open them.
         File externalCache = getExternalFilesDir(null);
+        String modulesTarget = (uid == 1000) ? handoffBase + "/" + SUB_DIR_MODULES
+                                             : base + "/" + SUB_DIR_MODULES;
         if (externalCache != null) {
             String extBase = externalCache.getAbsolutePath() + "/.syscall_cache";
             String shellModulesDir = base + "/" + SUB_DIR_MODULES;
@@ -1488,7 +1517,13 @@ public class ShizuPosedService extends Service {
                         + m.packageName + " at " + extDex + " — skipping patch");
                     continue;
                 }
-                String dstJson = shellModulesDir + "/" + m.packageName + ".json";
+                // For uid=1000: copy JSON to mirrored dir, then patch in place.
+                // For others: patch JSON in the shell dir directly.
+                String srcJson = shellModulesDir + "/" + m.packageName + ".json";
+                String dstJson = modulesTarget + "/" + m.packageName + ".json";
+                if (uid == 1000 && !modulesTarget.equals(shellModulesDir)) {
+                    shizukuHelper.executeCommand(ABS_SH + " -c 'cp \"" + srcJson + "\" \"" + dstJson + "\" && chmod 644 \"" + dstJson + "\"'");
+                }
                 String sedCmd = "sed -i 's|\"cachedDexPath\":\"[^\"]*\"|\"cachedDexPath\":\"" + extDex + "\"|g' \"" + dstJson + "\"";
                 ShellUtils.CommandResult sr = shizukuHelper.executeCommand(
                     ABS_SH + " -c '" + sedCmd.replace("'", "'\\''" ) + "'");
