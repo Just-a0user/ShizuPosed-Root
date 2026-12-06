@@ -18,13 +18,19 @@
 #define ALOGW(...) __android_log_print(ANDROID_LOG_WARN,  LOG_TAG, __VA_ARGS__)
 #define ALOGE(...) __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, __VA_ARGS__)
 
-#define SHIZUPOSED_VERSION "1.2.3"
+#define SHIZUPOSED_VERSION "1.2.4"
 
 #define MAX_ART_HOOKS    256
 #define MAX_INLINE_HOOKS 256
 #define MAX_CALLBACKS    256
 
 extern void __clear_cache(void *start, void *end);
+
+/* ─────────────────────────────────────────────────────────────
+ * Global JavaVM — saved in JNI_OnLoad for use by xposed_init thread
+ * ───────────────────────────────────────────────────────────── */
+
+static JavaVM *g_jvm = NULL;
 
 /* ─────────────────────────────────────────────────────────────
  * Debug logging flag
@@ -106,6 +112,212 @@ int64_t szp_take_dispatch_result(void) {
 
 int32_t szp_stashed_result_set(void) {
     return t_dispatchResult.has_result;
+}
+
+/* ─────────────────────────────────────────────────────────────
+ * xposed_init bootstrap — called by root_inject after dlopen
+ *
+ * Runs on a new pthread so it doesn’t block the dlopen caller.
+ * Reads /proc/self/cmdline for the package name, then calls
+ * XposedHook.main(String[]) via JNI on the target’s own JVM.
+ *
+ * The shell base path is taken from the system property
+ * "shizuposed.shell.base" if already set (it won’t be in the
+ * ptrace path, so we fall back to the well-known primary path).
+ * ───────────────────────────────────────────────────────────── */
+
+#define SZP_SHELL_BASE_PRIMARY "/data/user/0/com.android.shell/files/.syscall_cache"
+#define SZP_SHELL_BASE_ALT     "/data/local/tmp/shizuposed"
+
+static void *xposed_init_thread(void *unused) {
+    (void) unused;
+
+    if (g_jvm == NULL) {
+        ALOGE("xposed_init: g_jvm is NULL");
+        return NULL;
+    }
+
+    /* Attach this thread to the JVM */
+    JNIEnv *env = NULL;
+    JavaVMAttachArgs args;
+    args.version = JNI_VERSION_1_6;
+    args.name    = "ShizuPosed-init";
+    args.group   = NULL;
+    jint rc = (*g_jvm)->AttachCurrentThread(g_jvm, &env, &args);
+    if (rc != JNI_OK || env == NULL) {
+        ALOGE("xposed_init: AttachCurrentThread failed: %d", rc);
+        return NULL;
+    }
+
+    /* Read package name from /proc/self/cmdline.
+     * cmdline is NUL-delimited: argv[0] is the process name which on
+     * Android equals the package name for app processes. */
+    char cmdline[256] = {0};
+    {
+        int fd = open("/proc/self/cmdline", O_RDONLY);
+        if (fd >= 0) {
+            ssize_t n = read(fd, cmdline, sizeof(cmdline) - 1);
+            close(fd);
+            if (n > 0) {
+                /* Replace any embedded NULs with spaces so we can log it,
+                 * but only keep up to the first NUL as the package name. */
+                for (ssize_t i = 0; i < n; i++) {
+                    if (cmdline[i] == '\0') { cmdline[i] = '\0'; break; }
+                }
+            }
+        }
+    }
+
+    if (cmdline[0] == '\0') {
+        ALOGE("xposed_init: could not read /proc/self/cmdline");
+        (*g_jvm)->DetachCurrentThread(g_jvm);
+        return NULL;
+    }
+
+    ALOGI("xposed_init: target package = %s", cmdline);
+
+    /* Determine shell base.  In the ptrace path there are no system
+     * properties set, so we probe both candidates. */
+    const char *shell_base = NULL;
+    {
+        struct stat st;
+        if (stat(SZP_SHELL_BASE_PRIMARY "/libs/libshizuposed.so", &st) == 0)
+            shell_base = SZP_SHELL_BASE_PRIMARY;
+        else if (stat(SZP_SHELL_BASE_ALT "/libs/libshizuposed.so", &st) == 0)
+            shell_base = SZP_SHELL_BASE_ALT;
+        else
+            shell_base = SZP_SHELL_BASE_PRIMARY;  /* best guess */
+    }
+    ALOGI("xposed_init: shell base = %s", shell_base);
+
+    /* Set system properties so XposedHook.resolveShellBaseFromProperty()
+     * and loadNativeLibs() find the right paths without reprobing. */
+    {
+        jclass sysPropClass = (*env)->FindClass(env, "java/lang/System");
+        if (sysPropClass != NULL) {
+            jmethodID setProperty = (*env)->GetStaticMethodID(
+                env, sysPropClass, "setProperty",
+                "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;");
+            if (setProperty != NULL) {
+                jstring key, val;
+
+                key = (*env)->NewStringUTF(env, "shizuposed.shell.base");
+                val = (*env)->NewStringUTF(env, shell_base);
+                if (key && val)
+                    (*env)->CallStaticObjectMethod(env, sysPropClass, setProperty, key, val);
+                if (key) (*env)->DeleteLocalRef(env, key);
+                if (val) (*env)->DeleteLocalRef(env, val);
+
+                /* libs sub-dir */
+                char libs_path[512];
+                snprintf(libs_path, sizeof(libs_path), "%s/libs", shell_base);
+                key = (*env)->NewStringUTF(env, "shizuposed.shell.libs");
+                val = (*env)->NewStringUTF(env, libs_path);
+                if (key && val)
+                    (*env)->CallStaticObjectMethod(env, sysPropClass, setProperty, key, val);
+                if (key) (*env)->DeleteLocalRef(env, key);
+                if (val) (*env)->DeleteLocalRef(env, val);
+
+                /* hook delay: 0 (we’re already inside the target process) */
+                key = (*env)->NewStringUTF(env, "shizuposed.hook.delay");
+                val = (*env)->NewStringUTF(env, "0");
+                if (key && val)
+                    (*env)->CallStaticObjectMethod(env, sysPropClass, setProperty, key, val);
+                if (key) (*env)->DeleteLocalRef(env, key);
+                if (val) (*env)->DeleteLocalRef(env, val);
+            }
+            (*env)->ExceptionClear(env);
+        }
+    }
+
+    /* Find XposedHook.main(String[]) */
+    jclass hookClass = (*env)->FindClass(
+        env, "com/shizuposed/manager/core/XposedHook");
+    if (hookClass == NULL) {
+        (*env)->ExceptionClear(env);
+        ALOGE("xposed_init: XposedHook class not found — "
+              "is XposedHook.dex loaded in this process?");
+        (*g_jvm)->DetachCurrentThread(g_jvm);
+        return NULL;
+    }
+
+    jmethodID mainMethod = (*env)->GetStaticMethodID(
+        env, hookClass, "main", "([Ljava/lang/String;)V");
+    if (mainMethod == NULL) {
+        (*env)->ExceptionClear(env);
+        ALOGE("xposed_init: XposedHook.main not found");
+        (*g_jvm)->DetachCurrentThread(g_jvm);
+        return NULL;
+    }
+
+    /* Build String[] args: { packageName }.
+     * XposedHook.main() uses args[0] as targetPackage, args[1] as
+     * expectedPid (we pass our own pid so the pid check passes), and
+     * args[2] as targetUid (we pass 0 to skip bootstrap-mode uid
+     * switch — we’re already inside the process). */
+    jclass strClass = (*env)->FindClass(env, "java/lang/String");
+    jobjectArray jargs = (*env)->NewObjectArray(env, 3, strClass, NULL);
+
+    jstring jpkg = (*env)->NewStringUTF(env, cmdline);
+    (*env)->SetObjectArrayElement(env, jargs, 0, jpkg);
+    (*env)->DeleteLocalRef(env, jpkg);
+
+    char pid_str[32];
+    snprintf(pid_str, sizeof(pid_str), "%d", (int) getpid());
+    jstring jpid = (*env)->NewStringUTF(env, pid_str);
+    (*env)->SetObjectArrayElement(env, jargs, 1, jpid);
+    (*env)->DeleteLocalRef(env, jpid);
+
+    /* uid=0: tells XposedHook to skip uid-switch and use post-app mode */
+    jstring juid = (*env)->NewStringUTF(env, "0");
+    (*env)->SetObjectArrayElement(env, jargs, 2, juid);
+    (*env)->DeleteLocalRef(env, juid);
+
+    ALOGI("xposed_init: calling XposedHook.main(\"%s\", %s, 0)",
+          cmdline, pid_str);
+
+    (*env)->CallStaticVoidMethod(env, hookClass, mainMethod, jargs);
+
+    if ((*env)->ExceptionCheck(env)) {
+        (*env)->ExceptionDescribe(env);
+        (*env)->ExceptionClear(env);
+        ALOGE("xposed_init: XposedHook.main threw an exception");
+    } else {
+        ALOGI("xposed_init: XposedHook.main returned normally");
+    }
+
+    (*env)->DeleteLocalRef(env, jargs);
+    (*g_jvm)->DetachCurrentThread(g_jvm);
+    return NULL;
+}
+
+/*
+ * xposed_init — exported symbol called by root_inject after dlopen.
+ *
+ * Spawns a detached thread so the dlopen call in root_inject’s
+ * remote_call returns immediately (the target process resumes
+ * normal execution on its own threads while this runs in parallel).
+ */
+void xposed_init(void) {
+    ALOGI("xposed_init: entry (libshizuposed v" SHIZUPOSED_VERSION ")");
+
+    if (g_jvm == NULL) {
+        ALOGE("xposed_init: g_jvm not set — JNI_OnLoad must run first");
+        return;
+    }
+
+    pthread_t tid;
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    int rc = pthread_create(&tid, &attr, xposed_init_thread, NULL);
+    pthread_attr_destroy(&attr);
+
+    if (rc != 0) {
+        ALOGE("xposed_init: pthread_create failed: %s", strerror(rc));
+    } else {
+        ALOGI("xposed_init: bootstrap thread spawned");
+    }
 }
 
 /* ─────────────────────────────────────────────────────────────
@@ -202,75 +414,25 @@ static int emit_load64_x16(uint32_t *p, uint64_t value) {
     return 4;
 }
 
-/*
- * True if the given ARM64 instruction is safe to replay at a
- * different address in the native-hook trampoline.
- *
- * Relocatable:
- *   - bti c/j/jc, nop, paciasp, pacibsp
- *   - stp/str xT, ..., [sp, #off]  (offset or pre/post-index on SP)
- *   - sub/add sp, sp, #imm
- *   - ldp/ldr xT, ..., [sp, #off]
- *   - ret
- *
- * NOT relocatable (would compute a wrong target at the trampoline):
- *   - adrp, adr
- *   - b/bl (26-bit relative)
- *   - ldr xT, <literal>  (pc-relative load)
- *   - add/sub with pc as the source
- */
 static int is_relocatable_insn(uint32_t insn) {
-    if (insn == 0xd503245fu) return 1;   /* bti c  */
-    if (insn == 0xd503249fu) return 1;   /* bti j  */
-    if (insn == 0xd50324dfu) return 1;   /* bti jc */
-    if (insn == 0xd50324ffu) return 1;   /* bti    */
-    if (insn == 0xd503201fu) return 1;   /* nop    */
-    if (insn == 0xd503233fu) return 1;   /* paciasp */
-    if (insn == 0xd503235fu) return 1;   /* pacibsp */
-
-    if ((insn & 0xffc003e0u) == 0xa98003e0u) return 1;  /* stp xT, xT2, [sp, #-N]! */
-    if ((insn & 0xff8003ffu) == 0xd10003ffu) return 1;  /* sub sp, sp, #imm */
-    if ((insn & 0xff8003ffu) == 0x910003ffu) return 1;  /* add sp, sp, #imm */
-    if ((insn & 0xffc003e0u) == 0xf90003e0u) return 1;  /* str xT, [sp, #off]  */
-    if ((insn & 0xffc003e0u) == 0xa90003e0u) return 1;  /* stp xT, xT2, [sp, #off] */
-    if ((insn & 0xffc003e0u) == 0xf94003e0u) return 1;  /* ldr xT, [sp, #off]  */
-    if ((insn & 0xffc003e0u) == 0xa94003e0u) return 1;  /* ldp xT, xT2, [sp, #off] */
-
-    if (insn == 0xd65f03c0u) return 1;   /* ret */
+    if (insn == 0xd503245fu) return 1;
+    if (insn == 0xd503249fu) return 1;
+    if (insn == 0xd50324dfu) return 1;
+    if (insn == 0xd50324ffu) return 1;
+    if (insn == 0xd503201fu) return 1;
+    if (insn == 0xd503233fu) return 1;
+    if (insn == 0xd503235fu) return 1;
+    if ((insn & 0xffc003e0u) == 0xa98003e0u) return 1;
+    if ((insn & 0xff8003ffu) == 0xd10003ffu) return 1;
+    if ((insn & 0xff8003ffu) == 0x910003ffu) return 1;
+    if ((insn & 0xffc003e0u) == 0xf90003e0u) return 1;
+    if ((insn & 0xffc003e0u) == 0xa90003e0u) return 1;
+    if ((insn & 0xffc003e0u) == 0xf94003e0u) return 1;
+    if ((insn & 0xffc003e0u) == 0xa94003e0u) return 1;
+    if (insn == 0xd65f03c0u) return 1;
     return 0;
 }
 
-/*
- * emit_callback_stub — the stub for one callback slot.
- *
- * Shape:
- *   BTI C                            (optional)
- *   stp  x0, x1, [sp, #-16]!
- *   stp  x2, x3, [sp, #-16]!
- *   stp  x4, x5, [sp, #-16]!
- *   stp  x6, x7, [sp, #-16]!
- *   mov  x0, #slot
- *   ldr  x9, =szp_dispatch_c
- *   blr  x9
- *   ldr  x9, =szp_stashed_result_set
- *   blr  x9
- *   cbz  x0, 1f
- *   ldr  x9, =szp_take_dispatch_result
- *   blr  x9
- *   mov  x16, x0
- *   ldp  x6, x7, [sp], #16
- *   ldp  x4, x5, [sp], #16
- *   ldp  x2, x3, [sp], #16
- *   ldp  x0, x1, [sp], #16
- *   mov  x0, x16
- *   ret
- * 1:
- *   ldp  x6, x7, [sp], #16
- *   ldp  x4, x5, [sp], #16
- *   ldp  x2, x3, [sp], #16
- *   ldp  x0, x1, [sp], #16
- *   br   x16
- */
 static size_t emit_callback_stub(uint32_t *p, int32_t slot,
                                  int64_t dispatch_addr,
                                  int64_t stashed_set_addr,
@@ -278,50 +440,36 @@ static size_t emit_callback_stub(uint32_t *p, int32_t slot,
                                  int64_t orig_entry,
                                  int use_bti) {
     size_t i = 0;
-
-    if (use_bti) p[i++] = 0xd503245fu;   /* BTI C */
-
+    if (use_bti) p[i++] = 0xd503245fu;
     p[i++] = insn_stp_pre_sp(0, 1);
     p[i++] = insn_stp_pre_sp(2, 3);
     p[i++] = insn_stp_pre_sp(4, 5);
     p[i++] = insn_stp_pre_sp(6, 7);
-
     p[i++] = 0xd2800000u | (((uint32_t) slot & 0xffffu) << 5);
-
     i += emit_load64_x9(&p[i], (uint64_t) dispatch_addr);
     p[i++] = INSN_BLR_X9;
-
     i += emit_load64_x9(&p[i], (uint64_t) stashed_set_addr);
     p[i++] = INSN_BLR_X9;
-
     size_t cbz_idx = i;
     p[i++] = 0xb4000000u;
     size_t after_cbz = i;
-
     i += emit_load64_x9(&p[i], (uint64_t) take_result_addr);
     p[i++] = INSN_BLR_X9;
-
-    p[i++] = 0xaa0003f0u;   /* mov x16, x0 */
-
+    p[i++] = 0xaa0003f0u;
     p[i++] = insn_ldp_post_sp(6, 7);
     p[i++] = insn_ldp_post_sp(4, 5);
     p[i++] = insn_ldp_post_sp(2, 3);
     p[i++] = insn_ldp_post_sp(0, 1);
-
-    p[i++] = 0xaa1003e0u;   /* mov x0, x16 */
+    p[i++] = 0xaa1003e0u;
     p[i++] = INSN_RET;
-
     size_t skip = i - after_cbz;
     p[cbz_idx] = 0xb4000000u | ((uint32_t) skip << 5);
-
     p[i++] = insn_ldp_post_sp(6, 7);
     p[i++] = insn_ldp_post_sp(4, 5);
     p[i++] = insn_ldp_post_sp(2, 3);
     p[i++] = insn_ldp_post_sp(0, 1);
-
     i += emit_load64_x16(&p[i], (uint64_t) orig_entry);
     p[i++] = INSN_BR_X16;
-
     return i * 4;
 }
 
@@ -350,10 +498,6 @@ Java_com_shizuposed_manager_core_NativeBridge_nLayoutInfo(
     return (*env)->NewStringUTF(env, buf);
 }
 
-/* ─────────────────────────────────────────────────────────────
- * nSetDebugLogging / nDescribeStubTemplate
- * ───────────────────────────────────────────────────────────── */
-
 JNIEXPORT void JNICALL
 Java_com_shizuposed_manager_core_NativeBridge_nSetDebugLogging(
         JNIEnv *env, jclass clazz, jboolean enabled) {
@@ -368,128 +512,73 @@ Java_com_shizuposed_manager_core_NativeBridge_nDescribeStubTemplate(
     (void) clazz;
     char buf[256];
     snprintf(buf, sizeof(buf),
-        "stub: self-contained (no template override, v1.2.3)");
+        "stub: self-contained (no template override, v" SHIZUPOSED_VERSION ")");
     return (*env)->NewStringUTF(env, buf);
 }
-
-/* ─────────────────────────────────────────────────────────────
- * JNI: nHookArtMethod
- * ───────────────────────────────────────────────────────────── */
 
 JNIEXPORT jboolean JNICALL
 Java_com_shizuposed_manager_core_NativeBridge_nHookArtMethod(
         JNIEnv *env, jclass clazz, jobject method,
         jlong replacement, jlongArray out_trampoline) {
     (void) clazz;
-
     if (env == NULL || method == NULL || replacement == 0) return JNI_FALSE;
-
     int64_t art_method = (int64_t) (*env)->FromReflectedMethod(env, method);
     if (art_method == 0) return JNI_FALSE;
     if (!g_layout_valid) return JNI_FALSE;
-
     pthread_mutex_lock(&g_art_mu);
-
     for (uint32_t i = 0; i < g_art_hook_count; i++) {
-        if (g_art_hooks[i].art_method == art_method) {
-            pthread_mutex_unlock(&g_art_mu);
-            return JNI_FALSE;
-        }
+        if (g_art_hooks[i].art_method == art_method) { pthread_mutex_unlock(&g_art_mu); return JNI_FALSE; }
     }
-    if (g_art_hook_count >= MAX_ART_HOOKS) {
-        pthread_mutex_unlock(&g_art_mu);
-        return JNI_FALSE;
-    }
-
-    int64_t orig_entry =
-        *(int64_t *) ((char *) art_method + g_layout_entry_offset);
-    if (orig_entry == 0) {
-        pthread_mutex_unlock(&g_art_mu);
-        return JNI_FALSE;
-    }
-
+    if (g_art_hook_count >= MAX_ART_HOOKS) { pthread_mutex_unlock(&g_art_mu); return JNI_FALSE; }
+    int64_t orig_entry = *(int64_t *) ((char *) art_method + g_layout_entry_offset);
+    if (orig_entry == 0) { pthread_mutex_unlock(&g_art_mu); return JNI_FALSE; }
     void *tramp = alloc_code_near(orig_entry, 0x20);
-    if (tramp == NULL) {
-        pthread_mutex_unlock(&g_art_mu);
-        return JNI_FALSE;
-    }
-
+    if (tramp == NULL) { pthread_mutex_unlock(&g_art_mu); return JNI_FALSE; }
     uint32_t *tp = (uint32_t *) tramp;
     emit_load64_x9(tp, (uint64_t) orig_entry);
     tp[4] = INSN_BR_X9;
     __clear_cache(tramp, (char *) tramp + 0x20);
     seal_code_page(tramp);
-
-    void *page = (void *) (((int64_t) art_method + g_layout_entry_offset)
-                           & ~0xfffULL);
-    if (mprotect(page, 0x1000, PROT_READ | PROT_WRITE) != 0) {
-        munmap(tramp, 0x20);
-        pthread_mutex_unlock(&g_art_mu);
-        return JNI_FALSE;
-    }
+    void *page = (void *) (((int64_t) art_method + g_layout_entry_offset) & ~0xfffULL);
+    if (mprotect(page, 0x1000, PROT_READ | PROT_WRITE) != 0) { munmap(tramp, 0x20); pthread_mutex_unlock(&g_art_mu); return JNI_FALSE; }
     *(int64_t *) ((char *) art_method + g_layout_entry_offset) = replacement;
-    __clear_cache((char *) art_method + g_layout_entry_offset,
-                  (char *) art_method + g_layout_entry_offset + 8);
+    __clear_cache((char *) art_method + g_layout_entry_offset, (char *) art_method + g_layout_entry_offset + 8);
     mprotect(page, 0x1000, PROT_READ);
-
     uint32_t slot = g_art_hook_count++;
     g_art_hooks[slot].art_method = art_method;
     g_art_hooks[slot].orig_entry = orig_entry;
     g_art_hooks[slot].trampoline = tramp;
     g_art_hooks[slot].tramp_len = 0x20;
-
-    ALOGI("art hook: %p entry %p -> %p (tramp %p)",
-          (void *) art_method, (void *) orig_entry,
-          (void *) replacement, tramp);
-
+    ALOGI("art hook: %p entry %p -> %p (tramp %p)", (void *) art_method, (void *) orig_entry, (void *) replacement, tramp);
     pthread_mutex_unlock(&g_art_mu);
-
     if (out_trampoline != NULL) {
         jsize n = (*env)->GetArrayLength(env, out_trampoline);
-        if (n > 0) {
-            jlong v = (jlong) (intptr_t) tramp;
-            (*env)->SetLongArrayRegion(env, out_trampoline, 0, 1, &v);
-        }
+        if (n > 0) { jlong v = (jlong) (intptr_t) tramp; (*env)->SetLongArrayRegion(env, out_trampoline, 0, 1, &v); }
     }
     return JNI_TRUE;
 }
-
-/* ─────────────────────────────────────────────────────────────
- * JNI: nUnhookArtMethod
- * ───────────────────────────────────────────────────────────── */
 
 JNIEXPORT jboolean JNICALL
 Java_com_shizuposed_manager_core_NativeBridge_nUnhookArtMethod(
         JNIEnv *env, jclass clazz, jobject method) {
     (void) clazz;
     if (env == NULL || method == NULL) return JNI_FALSE;
-
     int64_t art_method = (int64_t) (*env)->FromReflectedMethod(env, method);
     if (art_method == 0) return JNI_FALSE;
-
     pthread_mutex_lock(&g_art_mu);
     for (uint32_t i = 0; i < g_art_hook_count; i++) {
         if (g_art_hooks[i].art_method != art_method) continue;
-
         int64_t orig_entry = g_art_hooks[i].orig_entry;
         void *tramp = g_art_hooks[i].trampoline;
         size_t tramp_len = g_art_hooks[i].tramp_len;
-
         uint32_t last = --g_art_hook_count;
         if (i != last) g_art_hooks[i] = g_art_hooks[last];
-
         pthread_mutex_unlock(&g_art_mu);
-
-        void *page = (void *) (((int64_t) art_method + g_layout_entry_offset)
-                               & ~0xfffULL);
-        if (mprotect(page, 0x1000, PROT_READ | PROT_WRITE) != 0) {
-            return JNI_FALSE;
-        }
+        void *page = (void *) (((int64_t) art_method + g_layout_entry_offset) & ~0xfffULL);
+        if (mprotect(page, 0x1000, PROT_READ | PROT_WRITE) != 0) return JNI_FALSE;
         *(int64_t *) ((char *) art_method + g_layout_entry_offset) = orig_entry;
-        __clear_cache((char *) art_method + g_layout_entry_offset,
-                      (char *) art_method + g_layout_entry_offset + 8);
+        __clear_cache((char *) art_method + g_layout_entry_offset, (char *) art_method + g_layout_entry_offset + 8);
         mprotect(page, 0x1000, PROT_READ);
-
         if (tramp != NULL) munmap(tramp, tramp_len);
         return JNI_TRUE;
     }
@@ -497,124 +586,66 @@ Java_com_shizuposed_manager_core_NativeBridge_nUnhookArtMethod(
     return JNI_FALSE;
 }
 
-/* ─────────────────────────────────────────────────────────────
- * JNI: nHookNative
- *
- * Writes a single 32-bit branch at the target's first
- * instruction. The second instruction stays intact — a thread
- * that's currently executing the function will see either the
- * old first instruction or the new branch, both of which are
- * valid. The trampoline saves the first 4 bytes and jumps back
- * to target+4.
- *
- * The trampoline replays src[0] verbatim, so src[0] must be
- * relocatable. If it isn't (ADRP, ADR, B, BL, LDR-literal,
- * ADD/SUB-from-PC), refuse the hook with JNI_FALSE so the
- * dispatcher can fall back to another backend.
- * ───────────────────────────────────────────────────────────── */
-
 JNIEXPORT jboolean JNICALL
 Java_com_shizuposed_manager_core_NativeBridge_nHookNative(
         JNIEnv *env, jclass clazz, jlong target, jlong replacement,
         jlongArray out_trampoline) {
     (void) clazz;
     if (target == 0 || replacement == 0) return JNI_FALSE;
-
     pthread_mutex_lock(&g_inline_mu);
-
     for (uint32_t i = 0; i < g_inline_hook_count; i++) {
-        if (g_inline_hooks[i].addr == (void *) (intptr_t) target) {
-            pthread_mutex_unlock(&g_inline_mu);
-            return JNI_FALSE;
-        }
+        if (g_inline_hooks[i].addr == (void *) (intptr_t) target) { pthread_mutex_unlock(&g_inline_mu); return JNI_FALSE; }
     }
-    if (g_inline_hook_count >= MAX_INLINE_HOOKS) {
-        pthread_mutex_unlock(&g_inline_mu);
-        return JNI_FALSE;
-    }
-
+    if (g_inline_hook_count >= MAX_INLINE_HOOKS) { pthread_mutex_unlock(&g_inline_mu); return JNI_FALSE; }
     uint32_t *src = (uint32_t *) (intptr_t) target;
     uint32_t first = src[0];
-
     if (!is_relocatable_insn(first)) {
-        ALOGW("nHookNative: first instruction 0x%08x at %p is not "
-              "relocatable — refusing (would produce a wrong trampoline)",
-              first, (void *) (intptr_t) target);
+        ALOGW("nHookNative: first instruction 0x%08x at %p is not relocatable", first, (void *) (intptr_t) target);
         pthread_mutex_unlock(&g_inline_mu);
         return JNI_FALSE;
     }
-
     void *tramp = alloc_code_near(target, 0x40);
-    if (tramp == NULL) {
-        pthread_mutex_unlock(&g_inline_mu);
-        return JNI_FALSE;
-    }
-
+    if (tramp == NULL) { pthread_mutex_unlock(&g_inline_mu); return JNI_FALSE; }
     uint32_t *tp = (uint32_t *) tramp;
-
     tp[0] = first;
     int n = emit_load64_x16(&tp[1], (uint64_t) ((char *) target + 4));
     tp[1 + n] = INSN_BR_X16;
     __clear_cache(tramp, (char *) tramp + 0x40);
     seal_code_page(tramp);
-
     void *page = (void *) (target & ~0xfffULL);
-    if (mprotect(page, 0x1000, PROT_READ | PROT_WRITE) != 0) {
-        munmap(tramp, 0x40);
-        pthread_mutex_unlock(&g_inline_mu);
-        return JNI_FALSE;
-    }
-
+    if (mprotect(page, 0x1000, PROT_READ | PROT_WRITE) != 0) { munmap(tramp, 0x40); pthread_mutex_unlock(&g_inline_mu); return JNI_FALSE; }
     int64_t delta = ((int64_t) replacement - (int64_t) target) >> 2;
     if (delta < -(1LL << 25) || delta >= (1LL << 25)) {
-        munmap(tramp, 0x40);
-        mprotect(page, 0x1000, PROT_READ | PROT_EXEC);
-        pthread_mutex_unlock(&g_inline_mu);
-        return JNI_FALSE;
+        munmap(tramp, 0x40); mprotect(page, 0x1000, PROT_READ | PROT_EXEC);
+        pthread_mutex_unlock(&g_inline_mu); return JNI_FALSE;
     }
-
     src[0] = ((uint32_t) delta & 0x3ffffffu) | 0x14000000u;
-    __clear_cache((void *) (intptr_t) target,
-                  (char *) (intptr_t) target + 4);
+    __clear_cache((void *) (intptr_t) target, (char *) (intptr_t) target + 4);
     mprotect(page, 0x1000, PROT_READ | PROT_EXEC);
-
     uint32_t slot = g_inline_hook_count++;
     g_inline_hooks[slot].addr = (void *) (intptr_t) target;
     g_inline_hooks[slot].saved_insn = first;
     g_inline_hooks[slot].trampoline = tramp;
     g_inline_hooks[slot].tramp_len = 0x40;
-
     pthread_mutex_unlock(&g_inline_mu);
-
     if (out_trampoline != NULL) {
         jsize sz = (*env)->GetArrayLength(env, out_trampoline);
-        if (sz > 0) {
-            jlong v = (jlong) (intptr_t) tramp;
-            (*env)->SetLongArrayRegion(env, out_trampoline, 0, 1, &v);
-        }
+        if (sz > 0) { jlong v = (jlong) (intptr_t) tramp; (*env)->SetLongArrayRegion(env, out_trampoline, 0, 1, &v); }
     }
     return JNI_TRUE;
 }
-
-/* ─────────────────────────────────────────────────────────────
- * JNI: nDlsym
- * ───────────────────────────────────────────────────────────── */
 
 JNIEXPORT jlong JNICALL
 Java_com_shizuposed_manager_core_NativeBridge_nDlsym(
         JNIEnv *env, jclass clazz, jstring lib, jstring sym) {
     (void) clazz;
-
     const char *libStr = (*env)->GetStringUTFChars(env, lib, NULL);
     const char *symStr = (*env)->GetStringUTFChars(env, sym, NULL);
     jlong result = 0;
-
     if (libStr != NULL && symStr != NULL) {
         void *h = dlopen(libStr, RTLD_NOW);
         if (h == NULL) h = dlopen(libStr, RTLD_LAZY);
-        if (h != NULL) {
-            result = (jlong) (intptr_t) dlsym(h, symStr);
-        }
+        if (h != NULL) result = (jlong) (intptr_t) dlsym(h, symStr);
         (*env)->ReleaseStringUTFChars(env, lib, libStr);
         (*env)->ReleaseStringUTFChars(env, sym, symStr);
     }
@@ -626,31 +657,18 @@ Java_com_shizuposed_manager_core_NativeBridge_nRegisterCallback(
         JNIEnv *env, jclass clazz, jobject method, jobject callback) {
     (void) clazz;
     if (method == NULL || callback == NULL) return 0;
-
     int64_t art_method = (int64_t) (*env)->FromReflectedMethod(env, method);
     if (art_method == 0) return 0;
-
     pthread_mutex_lock(&g_callback_mu);
-
     for (uint32_t i = 0; i < g_callback_count; i++) {
-        if (g_callbacks[i].art_method == art_method) {
-            pthread_mutex_unlock(&g_callback_mu);
-            return 0;
-        }
+        if (g_callbacks[i].art_method == art_method) { pthread_mutex_unlock(&g_callback_mu); return 0; }
     }
-
-    if (g_callback_count >= MAX_CALLBACKS) {
-        pthread_mutex_unlock(&g_callback_mu);
-        return 0;
-    }
-
+    if (g_callback_count >= MAX_CALLBACKS) { pthread_mutex_unlock(&g_callback_mu); return 0; }
     if (szp_dispatch_c == NULL) {
-        ALOGW("registerCallback: szp_dispatch_c unresolved "
-              "(libxstealth.so not loaded) — refusing stub");
+        ALOGW("registerCallback: szp_dispatch_c unresolved — refusing stub");
         pthread_mutex_unlock(&g_callback_mu);
         return 0;
     }
-
     jobject cb_ref = (*env)->NewGlobalRef(env, callback);
     jobject mt_ref = (*env)->NewGlobalRef(env, method);
     if (cb_ref == NULL || mt_ref == NULL) {
@@ -659,7 +677,6 @@ Java_com_shizuposed_manager_core_NativeBridge_nRegisterCallback(
         pthread_mutex_unlock(&g_callback_mu);
         return 0;
     }
-
     void *stub = alloc_code_near(art_method, 0x100);
     if (stub == NULL) {
         (*env)->DeleteGlobalRef(env, cb_ref);
@@ -667,38 +684,26 @@ Java_com_shizuposed_manager_core_NativeBridge_nRegisterCallback(
         pthread_mutex_unlock(&g_callback_mu);
         return 0;
     }
-
     uint32_t slot = g_callback_count;
-
-    int use_bti = 1;
-
     int64_t orig_entry_for_stub = 0;
-    if (g_layout_valid) {
-        orig_entry_for_stub =
-            *(int64_t *) ((char *) art_method + g_layout_entry_offset);
-    }
+    if (g_layout_valid)
+        orig_entry_for_stub = *(int64_t *) ((char *) art_method + g_layout_entry_offset);
     if (orig_entry_for_stub == 0) {
-        ALOGW("registerCallback: could not read original entry for "
-              "method %p", (void *) art_method);
+        ALOGW("registerCallback: could not read original entry for method %p", (void *) art_method);
         munmap(stub, 0x100);
         (*env)->DeleteGlobalRef(env, cb_ref);
         (*env)->DeleteGlobalRef(env, mt_ref);
         pthread_mutex_unlock(&g_callback_mu);
         return 0;
     }
-
     size_t stub_len = emit_callback_stub(
-        (uint32_t *) stub,
-        (int32_t) slot,
+        (uint32_t *) stub, (int32_t) slot,
         (int64_t) (intptr_t) &szp_dispatch_c,
         (int64_t) (intptr_t) &szp_stashed_result_set,
         (int64_t) (intptr_t) &szp_take_dispatch_result,
-        orig_entry_for_stub,
-        use_bti);
-
+        orig_entry_for_stub, 1);
     __clear_cache(stub, (char *) stub + stub_len);
     seal_code_page(stub);
-
     g_callback_count++;
     g_callbacks[slot].art_method = art_method;
     g_callbacks[slot].callback = cb_ref;
@@ -706,10 +711,7 @@ Java_com_shizuposed_manager_core_NativeBridge_nRegisterCallback(
     g_callbacks[slot].stub = stub;
     g_callbacks[slot].stub_len = stub_len;
     g_callbacks[slot].slot = (int32_t) slot;
-
-    ALOGI("registerCallback: method %p -> stub %p (slot %d, %zu bytes)",
-          (void *) art_method, stub, slot, stub_len);
-
+    ALOGI("registerCallback: method %p -> stub %p (slot %d, %zu bytes)", (void *) art_method, stub, slot, stub_len);
     pthread_mutex_unlock(&g_callback_mu);
     return (jlong) (intptr_t) stub;
 }
@@ -719,24 +721,18 @@ Java_com_shizuposed_manager_core_NativeBridge_nUnregisterCallback(
         JNIEnv *env, jclass clazz, jobject method) {
     (void) clazz;
     if (method == NULL) return JNI_FALSE;
-
     int64_t art_method = (int64_t) (*env)->FromReflectedMethod(env, method);
     if (art_method == 0) return JNI_FALSE;
-
     pthread_mutex_lock(&g_callback_mu);
     for (uint32_t i = 0; i < g_callback_count; i++) {
         if (g_callbacks[i].art_method != art_method) continue;
-
         jobject cb = g_callbacks[i].callback;
         jobject mt = g_callbacks[i].method_ref;
         void *stub = g_callbacks[i].stub;
         size_t stub_len = g_callbacks[i].stub_len;
-
         uint32_t last = --g_callback_count;
         if (i != last) g_callbacks[i] = g_callbacks[last];
-
         pthread_mutex_unlock(&g_callback_mu);
-
         if (cb) (*env)->DeleteGlobalRef(env, cb);
         if (mt) (*env)->DeleteGlobalRef(env, mt);
         if (stub) munmap(stub, stub_len);
@@ -745,10 +741,6 @@ Java_com_shizuposed_manager_core_NativeBridge_nUnregisterCallback(
     pthread_mutex_unlock(&g_callback_mu);
     return JNI_FALSE;
 }
-
-/* ─────────────────────────────────────────────────────────────
- * JNI: nSetDispatchResult
- * ───────────────────────────────────────────────────────────── */
 
 JNIEXPORT void JNICALL
 Java_com_shizuposed_manager_core_NativeBridge_nSetDispatchResult(
@@ -760,38 +752,12 @@ Java_com_shizuposed_manager_core_NativeBridge_nSetDispatchResult(
 }
 
 /* ─────────────────────────────────────────────────────────────
- * Direct-C handoff exports for CallSite's deferred-trigger path.
- *
- * These are not JNI functions: they take an ArtMethod* directly
- * and are callable from the interpreter trampoline, where no
- * JNIEnv* is guaranteed.
+ * Direct-C handoff exports for CallSite
  * ───────────────────────────────────────────────────────────── */
 
-/*
- * Idempotent entry-point replacement for an ArtMethod that
- * already has a registered callback stub.
- *
- * Called by CallSite's interpreter trampoline on first sighting
- * of a hooked ArtMethod. Behaviour:
- *   • If already hooked, returns the existing trampoline
- *     (so CallSite's branch is idempotent).
- *   • If a callback stub is registered for this ArtMethod,
- *     installs it as the entry point exactly as nHookArtMethod
- *     would, and returns the new trampoline.
- *   • Otherwise returns 0 — CallSite's trampoline falls through
- *     to the original handler, unchanged.
- *
- * The callback registry is NOT modified here. The Java layer
- * must have called nRegisterCallback first; this function only
- * performs the entry-point replacement that CallSite was
- * deferring.
- */
 int64_t shizuposed_lazy_install_artmethod(int64_t art_method) {
     if (art_method == 0 || !g_layout_valid) return 0;
-
     pthread_mutex_lock(&g_art_mu);
-
-    /* Already hooked? Return the existing trampoline (idempotent). */
     for (uint32_t i = 0; i < g_art_hook_count; i++) {
         if (g_art_hooks[i].art_method == art_method) {
             int64_t t = (int64_t) (intptr_t) g_art_hooks[i].trampoline;
@@ -799,109 +765,54 @@ int64_t shizuposed_lazy_install_artmethod(int64_t art_method) {
             return t;
         }
     }
-
-    if (g_art_hook_count >= MAX_ART_HOOKS) {
-        pthread_mutex_unlock(&g_art_mu);
-        return 0;
-    }
-
-    int64_t orig_entry =
-        *(int64_t *) ((char *) art_method + g_layout_entry_offset);
-    if (orig_entry == 0) {
-        pthread_mutex_unlock(&g_art_mu);
-        return 0;
-    }
-
-    /*
-     * Find the callback stub registered via nRegisterCallback.
-     * Without one there is nothing to install; refuse so CallSite
-     * falls through to the original handler.
-     */
+    if (g_art_hook_count >= MAX_ART_HOOKS) { pthread_mutex_unlock(&g_art_mu); return 0; }
+    int64_t orig_entry = *(int64_t *) ((char *) art_method + g_layout_entry_offset);
+    if (orig_entry == 0) { pthread_mutex_unlock(&g_art_mu); return 0; }
     int64_t replacement = 0;
     pthread_mutex_lock(&g_callback_mu);
     for (uint32_t i = 0; i < g_callback_count; i++) {
-        if (g_callbacks[i].art_method == art_method) {
-            replacement = (int64_t) (intptr_t) g_callbacks[i].stub;
-            break;
-        }
+        if (g_callbacks[i].art_method == art_method) { replacement = (int64_t) (intptr_t) g_callbacks[i].stub; break; }
     }
     pthread_mutex_unlock(&g_callback_mu);
-
-    if (replacement == 0) {
-        pthread_mutex_unlock(&g_art_mu);
-        return 0;
-    }
-
+    if (replacement == 0) { pthread_mutex_unlock(&g_art_mu); return 0; }
     void *tramp = alloc_code_near(orig_entry, 0x20);
-    if (tramp == NULL) {
-        pthread_mutex_unlock(&g_art_mu);
-        return 0;
-    }
-
+    if (tramp == NULL) { pthread_mutex_unlock(&g_art_mu); return 0; }
     uint32_t *tp = (uint32_t *) tramp;
     emit_load64_x9(tp, (uint64_t) orig_entry);
     tp[4] = INSN_BR_X9;
     __clear_cache(tramp, (char *) tramp + 0x20);
     seal_code_page(tramp);
-
-    void *page = (void *) (((int64_t) art_method + g_layout_entry_offset)
-                           & ~0xfffULL);
-    if (mprotect(page, 0x1000, PROT_READ | PROT_WRITE) != 0) {
-        munmap(tramp, 0x20);
-        pthread_mutex_unlock(&g_art_mu);
-        return 0;
-    }
+    void *page = (void *) (((int64_t) art_method + g_layout_entry_offset) & ~0xfffULL);
+    if (mprotect(page, 0x1000, PROT_READ | PROT_WRITE) != 0) { munmap(tramp, 0x20); pthread_mutex_unlock(&g_art_mu); return 0; }
     *(int64_t *) ((char *) art_method + g_layout_entry_offset) = replacement;
-    __clear_cache((char *) art_method + g_layout_entry_offset,
-                  (char *) art_method + g_layout_entry_offset + 8);
+    __clear_cache((char *) art_method + g_layout_entry_offset, (char *) art_method + g_layout_entry_offset + 8);
     mprotect(page, 0x1000, PROT_READ);
-
     uint32_t slot = g_art_hook_count++;
     g_art_hooks[slot].art_method = art_method;
     g_art_hooks[slot].orig_entry = orig_entry;
     g_art_hooks[slot].trampoline = tramp;
     g_art_hooks[slot].tramp_len = 0x20;
-
-    ALOGI("lazy_install: art_method %p entry %p -> stub %p (tramp %p)",
-          (void *) art_method, (void *) orig_entry,
-          (void *) replacement, tramp);
-
+    ALOGI("lazy_install: art_method %p entry %p -> stub %p (tramp %p)", (void *) art_method, (void *) orig_entry, (void *) replacement, tramp);
     pthread_mutex_unlock(&g_art_mu);
     return (int64_t) (intptr_t) tramp;
 }
 
-/*
- * Direct-C mirror of nUnhookArtMethod for CallSite's handoff
- * path. Restores the original entry point and frees the
- * trampoline. Returns 1 on success, 0 if the method wasn't
- * hooked by the ArtMethod path.
- */
 int32_t shizuposed_unhook_artmethod(int64_t art_method) {
     if (art_method == 0 || !g_layout_valid) return 0;
-
     pthread_mutex_lock(&g_art_mu);
     for (uint32_t i = 0; i < g_art_hook_count; i++) {
         if (g_art_hooks[i].art_method != art_method) continue;
-
         int64_t orig_entry = g_art_hooks[i].orig_entry;
         void *tramp = g_art_hooks[i].trampoline;
         size_t tramp_len = g_art_hooks[i].tramp_len;
-
         uint32_t last = --g_art_hook_count;
         if (i != last) g_art_hooks[i] = g_art_hooks[last];
-
         pthread_mutex_unlock(&g_art_mu);
-
-        void *page = (void *) (((int64_t) art_method + g_layout_entry_offset)
-                               & ~0xfffULL);
-        if (mprotect(page, 0x1000, PROT_READ | PROT_WRITE) != 0) {
-            return 0;
-        }
+        void *page = (void *) (((int64_t) art_method + g_layout_entry_offset) & ~0xfffULL);
+        if (mprotect(page, 0x1000, PROT_READ | PROT_WRITE) != 0) return 0;
         *(int64_t *) ((char *) art_method + g_layout_entry_offset) = orig_entry;
-        __clear_cache((char *) art_method + g_layout_entry_offset,
-                      (char *) art_method + g_layout_entry_offset + 8);
+        __clear_cache((char *) art_method + g_layout_entry_offset, (char *) art_method + g_layout_entry_offset + 8);
         mprotect(page, 0x1000, PROT_READ);
-
         if (tramp != NULL) munmap(tramp, tramp_len);
         return 1;
     }
@@ -910,12 +821,14 @@ int32_t shizuposed_unhook_artmethod(int64_t art_method) {
 }
 
 /* ─────────────────────────────────────────────────────────────
- * JNI_OnLoad
+ * JNI_OnLoad — saves g_jvm for xposed_init thread
  * ───────────────────────────────────────────────────────────── */
 
 JNIEXPORT jint JNICALL
 JNI_OnLoad(JavaVM *vm, void *reserved) {
     (void) reserved;
+
+    g_jvm = vm;   /* save for xposed_init thread */
 
     JNIEnv *env = NULL;
     if ((*vm)->GetEnv(vm, (void **) &env, JNI_VERSION_1_6) != JNI_OK) {
@@ -927,8 +840,7 @@ JNI_OnLoad(JavaVM *vm, void *reserved) {
     jclass obj = (*env)->FindClass(env, "java/lang/Object");
     if (obj != NULL) {
         jmethodID hash = (*env)->GetMethodID(env, obj, "hashCode", "()I");
-        jmethodID str  = (*env)->GetMethodID(env, obj, "toString",
-                                             "()Ljava/lang/String;");
+        jmethodID str  = (*env)->GetMethodID(env, obj, "toString", "()Ljava/lang/String;");
         if (hash != NULL && str != NULL) {
             int64_t mh = (int64_t) hash;
             int64_t ms = (int64_t) str;
@@ -957,8 +869,7 @@ JNI_OnLoad(JavaVM *vm, void *reserved) {
         ALOGE("probe: Object not found");
     }
 
-    jclass nb = (*env)->FindClass(env,
-        "com/shizuposed/manager/core/NativeBridge");
+    jclass nb = (*env)->FindClass(env, "com/shizuposed/manager/core/NativeBridge");
     if (nb == NULL) {
         ALOGE("NativeBridge class not found");
     } else {
@@ -989,9 +900,7 @@ JNI_OnLoad(JavaVM *vm, void *reserved) {
         };
         int rc = (*env)->RegisterNatives(env, nb, methods,
             sizeof(methods) / sizeof(methods[0]));
-        if (rc != 0) {
-            ALOGE("RegisterNatives failed: %d", rc);
-        }
+        if (rc != 0) ALOGE("RegisterNatives failed: %d", rc);
     }
 
     return JNI_VERSION_1_6;
