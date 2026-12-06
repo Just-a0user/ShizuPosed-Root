@@ -53,6 +53,19 @@ public class XposedHook {
     private static final String SHELL_BASE_FALLBACK =
         "/data/local/tmp/shizuposed";
 
+    /**
+     * Handoff file written by ShizuPosedService before every root injection.
+     * Written as root (world-readable), read here before any other probe.
+     * Tells the payload which base dir the manager actually wrote modules to.
+     * This is the fix for the "modules dir mismatch on ptrace path" bug:
+     * when the payload is dlopen-loaded into an existing process (uid=1000),
+     * there is no -Dshizuposed.shell.base JVM property in that process, so
+     * we need an out-of-band channel. A world-readable file at a fixed path
+     * is the simplest option that survives across process boundaries.
+     */
+    private static final String HANDOFF_FILE =
+        "/data/local/tmp/.szp_base";
+
     private static final String BASE_DIR;
     private static final String MODULES_DIR;
     private static final String HOOKED_DIR;
@@ -107,11 +120,42 @@ public class XposedHook {
     // ═════════════════════════════════════════════════════════════════
 
     private static String resolveShellBaseFromProperty() {
+        // Priority 1: JVM system property (set via -D flag when the payload is
+        // launched as its own process by launchAppUnderShizuPosed).
         String fromProp = System.getProperty("shizuposed.shell.base");
         if (fromProp != null && !fromProp.isEmpty()) {
             return fromProp;
         }
 
+        // Priority 2: handoff file written by ShizuPosedService before every
+        // root ptrace injection. The injected payload runs inside an existing
+        // process that was never launched with -Dshizuposed.shell.base, so the
+        // JVM property is absent. The file bridges that gap.
+        try {
+            File hf = new File(HANDOFF_FILE);
+            if (hf.exists() && hf.length() > 0 && hf.length() < 512) {
+                byte[] buf = new byte[(int) hf.length()];
+                int n;
+                try (java.io.FileInputStream fis = new java.io.FileInputStream(hf)) {
+                    n = fis.read(buf);
+                }
+                if (n > 0) {
+                    String base = new String(buf, 0, n,
+                        java.nio.charset.StandardCharsets.UTF_8).trim();
+                    if (!base.isEmpty()) {
+                        // Log to stdout — LOG_FILE isn't set yet when static
+                        // initializer runs, but stdout lands in xposed.log
+                        // via the FileWriter in log() once BASE_DIR is known.
+                        System.out.println("[XposedHook] shell base from handoff file: " + base);
+                        return base;
+                    }
+                }
+            }
+        } catch (Throwable t) {
+            System.out.println("[XposedHook] handoff file read failed: " + t.getMessage());
+        }
+
+        // Priority 3: writability probe (original behaviour).
         if (isDirWritable(SHELL_BASE_PRIMARY)) return SHELL_BASE_PRIMARY;
         if (isDirWritable(SHELL_BASE_FALLBACK)) return SHELL_BASE_FALLBACK;
 
@@ -1373,12 +1417,6 @@ public class XposedHook {
                 moduleLoader = loader;
             }
 
-            // Log what the two 1.4.9 link-compatibility interfaces
-            // mean for this module. Both link; only
-            // IXposedHookDynamic gets the framework to drive its
-            // lifecycle. IXposedHookCmdInit links but its callback
-            // (initCmdProcess) is never invoked, because the cmd
-            // process is unreachable.
             explainModuleInterfaces(moduleClass, info.packageName);
 
             if (param != null && moduleLoader != null) {
@@ -1417,11 +1455,6 @@ public class XposedHook {
                     .driveModule(instance, moduleClass, moduleLoader,
                                  appLoader, param, info);
             } else if (instance instanceof IXposedHookLoadPackage) {
-                // IXposedHookDynamic extends IXposedHookLoadPackage,
-                // so a module that implements the composite lands
-                // here. The composite is a declaration of intent;
-                // the lifecycle is the same as a plain
-                // IXposedHookLoadPackage module.
                 log("Calling handleLoadPackage on "
                     + instance.getClass().getName()
                     + " for pkg=" + param.packageName
@@ -1452,23 +1485,6 @@ public class XposedHook {
                     }
                 }
 
-                // Capture method baselines for any classes this
-                // module just hooked. Called per-module (not once
-                // at install) because:
-                //
-                //   • Classic modules install hooks during
-                //     handleLoadPackage, which runs before this
-                //     point.
-                //   • libxposed modules install hooks during
-                //     onPackageLoaded, which also runs before
-                //     this point (it's inside driveModule).
-                //
-                // In both cases, HookEngine.getHookedClassNames()
-                // now contains this module's hooked classes, and
-                // the capture reflects the pre-hook state for
-                // them. Calling this once at ApiProtectionCheck
-                // install() time (before any entry point ran)
-                // captured nothing.
                 try {
                     MethodBaselineCheck.captureDynamicBaselines(appLoader);
                 } catch (Throwable t) {
@@ -1492,39 +1508,6 @@ public class XposedHook {
         }
     }
 
-    /**
-     * Log what the two 1.4.9 link-compatibility interfaces mean for
-     * this module.
-     *
-     * Both interfaces link (the module class loads, the class's
-     * implemented interfaces resolve). What differs is whether the
-     * framework drives the module through them:
-     *
-     *   IXposedHookDynamic
-     *     Fully supported. The composite extends
-     *     IXposedHookLoadPackage, IXposedHookZygoteInit, and
-     *     IXposedHookInitPackageResources, so a module that
-     *     implements it gets handleLoadPackage (via the
-     *     instanceof check above), initZygote (via callInitZygote),
-     *     and handleInitPackageResources (via
-     *     callInitPackageResources). The marker just signals
-     *     "I intend to hook dynamically-loaded classes"; the
-     *     actual loader detection is provided by
-     *     ClassLoadingBridge.
-     *
-     *   IXposedHookCmdInit
-     *     Links but never invoked. The cmd process runs under a
-     *     protected UID (2000, shell) and cannot be bootstrapped.
-     *     initCmdProcess is declared on the interface so the
-     *     module class loads; the framework never calls it. This
-     *     is the same pattern as onSystemServerStarting and
-     *     onHotReloading in the libxposed API.
-     *
-     * Logging both here means the activation diagnostic can tell
-     * a user why a module that implements these interfaces
-     * behaves the way it does, instead of leaving them with a
-     * silent "not activated."
-     */
     private static void explainModuleInterfaces(Class<?> moduleClass,
                                                  String modulePackage) {
         try {
@@ -1545,9 +1528,6 @@ public class XposedHook {
                     + "only");
             }
         } catch (Throwable t) {
-            // Reflection over interfaces should never throw, but if
-            // it does, don't fail the load. The log line is a
-            // diagnostic, not a gate.
             log("explainModuleInterfaces threw for " + modulePackage
                 + ": " + t.getMessage());
         }
@@ -1930,9 +1910,6 @@ public class XposedHook {
                 }
             }
 
-            // Fall back to recommendedApps (from scope.list) when hookedApps was
-            // never populated by the user via the scope picker. This covers modules
-            // installed before the auto-seed fix and avoids requiring a reinstall.
             if (i.hookedApps.isEmpty()) {
                 JSONArray recommended = o.optJSONArray("recommendedApps");
                 if (recommended != null) {
@@ -1998,7 +1975,7 @@ public class XposedHook {
     }
 
     private static void logBox(String title, String sub) {
-        log("── " + title + " ──");
+        log("\u2500\u2500 " + title + " \u2500\u2500");
         log(sub);
     }
 

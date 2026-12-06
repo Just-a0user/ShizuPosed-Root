@@ -60,6 +60,14 @@ public class ShizuPosedService extends Service {
 
     private static final String SHELL_BASE_FILE = ".shell_base";
 
+    /**
+     * Handoff file read by XposedHook.resolveShellBaseFromProperty() when the
+     * payload is loaded via ptrace into an already-running process (uid=1000).
+     * Written as root (world-readable) before every injectProcessViaRoot() call.
+     * This path must match XposedHook.HANDOFF_FILE exactly.
+     */
+    private static final String HANDOFF_FILE = "/data/local/tmp/.szp_base";
+
     public static final String ACTION_REPUSH_MODULES =
         "com.shizuposed.manager.ACTION_REPUSH_MODULES";
     public static final String ACTION_LAUNCH_APP =
@@ -181,9 +189,9 @@ public class ShizuPosedService extends Service {
         }
     }
 
-    // ═════════════════════════════════════════════════════════════
+    // ═════════════════════════════════════════════════════════════════
     // SHELL BASE RESOLUTION
-    // ═════════════════════════════════════════════════════════════
+    // ═════════════════════════════════════════════════════════════════
 
     public static String getResolvedShellBase() {
         String b = sResolvedShellBase;
@@ -255,9 +263,52 @@ public class ShizuPosedService extends Service {
     private static String shellPath(String base, String sub)   { return base + "/" + sub; }
     private static String shellFile(String base, String name)  { return base + "/" + name; }
 
-    // ═════════════════════════════════════════════════════════════
+    // ═════════════════════════════════════════════════════════════════
+    // HANDOFF FILE — root ptrace path base dir broadcast
+    // ═════════════════════════════════════════════════════════════════
+
+    /**
+     * Write the manager's resolved shell base to HANDOFF_FILE as root.
+     *
+     * XposedHook.resolveShellBaseFromProperty() reads this file (priority 2)
+     * when it has no -Dshizuposed.shell.base JVM property — which is always
+     * the case when it is dlopen-loaded into an existing process via ptrace.
+     *
+     * Written world-readable (chmod 644) so uid=1000 (Dressroom, Settings)
+     * can read it. The file is small (<512 bytes) and contains only the
+     * resolved shell base path.
+     */
+    private void writeHandoffFile(String base) {
+        if (base == null || base.isEmpty()) return;
+        try {
+            // Write via root so we can hit /data/local/tmp unconditionally
+            // regardless of which UID we are (manager runs as normal app UID).
+            String safeBase = base.replace("'", "'\\''" );
+            String script = "printf '%s' '" + safeBase + "' > " + HANDOFF_FILE
+                + " && chmod 644 " + HANDOFF_FILE;
+            String[] cmd = {"su", "-c", script};
+            Process p = Runtime.getRuntime().exec(cmd);
+            int exit = p.waitFor();
+            if (exit == 0) {
+                if (logger != null) {
+                    logger.i("Wrote handoff file: " + HANDOFF_FILE + " -> " + base);
+                }
+            } else {
+                if (logger != null) {
+                    logger.w("writeHandoffFile: su exited " + exit
+                        + " — ptrace path will fall back to probe");
+                }
+            }
+        } catch (Throwable t) {
+            if (logger != null) {
+                logger.w("writeHandoffFile threw: " + t.getMessage());
+            }
+        }
+    }
+
+    // ═════════════════════════════════════════════════════════════════
     // SPAWN-TOOL PROBING
-    // ═════════════════════════════════════════════════════════════
+    // ═════════════════════════════════════════════════════════════════
 
     private void probeSpawnTools() {
         if (sSpawnFormResolved) return;
@@ -302,9 +353,9 @@ public class ShizuPosedService extends Service {
         return "";
     }
 
-    // ═════════════════════════════════════════════════════════════
+    // ═════════════════════════════════════════════════════════════════
     // AUTHORIZATION GATE
-    // ═════════════════════════════════════════════════════════════
+    // ═════════════════════════════════════════════════════════════════
 
     private boolean isAuthorizedNow() {
         try {
@@ -316,9 +367,9 @@ public class ShizuPosedService extends Service {
         }
     }
 
-    // ═════════════════════════════════════════════════════════════
+    // ═════════════════════════════════════════════════════════════════
     // LIFECYCLE
-    // ═════════════════════════════════════════════════════════════
+    // ═════════════════════════════════════════════════════════════════
 
     @Override
     public void onCreate() {
@@ -489,9 +540,9 @@ public class ShizuPosedService extends Service {
         super.onDestroy();
     }
 
-    // ═════════════════════════════════════════════════════════════
+    // ═════════════════════════════════════════════════════════════════
     // ENSURE RUNNING
-    // ═════════════════════════════════════════════════════════════
+    // ═════════════════════════════════════════════════════════════════
 
     private void onEnsureRunning() {
         if (logger != null) logger.i("onEnsureRunning: isRunning=" + isRunning.get() + " workerHandler=" + (workerHandler != null ? "ready" : "null") + " authorized=" + (shizukuHelper != null && shizukuHelper.isAuthorized()));
@@ -580,9 +631,9 @@ public class ShizuPosedService extends Service {
         catch (Throwable t) { sWriteSecureEffective = false; logger.w("bootstrap: direct write probe threw: " + t.getMessage()); }
     }
 
-    // ═════════════════════════════════════════════════════════════
+    // ═════════════════════════════════════════════════════════════════
     // LAUNCH RESULT BROADCAST
-    // ═════════════════════════════════════════════════════════════
+    // ═════════════════════════════════════════════════════════════════
 
     private void broadcastOnce(String packageName, AtomicBoolean sent, boolean ok, String message) {
         if (!sent.compareAndSet(false, true)) return;
@@ -606,9 +657,9 @@ public class ShizuPosedService extends Service {
         broadcastLaunchResult(MAINTENANCE_RESULT_PKG, ok, message);
     }
 
-    // ═════════════════════════════════════════════════════════════
+    // ═════════════════════════════════════════════════════════════════
     // MAINTENANCE
-    // ═════════════════════════════════════════════════════════════
+    // ═════════════════════════════════════════════════════════════════
 
     public String clearShellSideLogs() {
         try {
@@ -670,9 +721,9 @@ public class ShizuPosedService extends Service {
         } catch (Throwable t) { if (logger != null) logger.w("cleanAllCaches threw: " + t.getMessage()); return "Error: " + t.getMessage(); }
     }
 
-    // ═════════════════════════════════════════════════════════════
+    // ═════════════════════════════════════════════════════════════════
     // NOTIFICATION
-    // ═════════════════════════════════════════════════════════════
+    // ═════════════════════════════════════════════════════════════════
 
     private void createNotificationChannel() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -697,9 +748,9 @@ public class ShizuPosedService extends Service {
         if (manager != null) manager.notify(NOTIFICATION_ID, buildNotification(status));
     }
 
-    // ═════════════════════════════════════════════════════════════
+    // ═════════════════════════════════════════════════════════════════
     // COMPONENT INIT
-    // ═════════════════════════════════════════════════════════════
+    // ═════════════════════════════════════════════════════════════════
 
     private void initComponents() {
         shizukuHelper = ShizukuHelper.getInstance(this);
@@ -709,9 +760,9 @@ public class ShizuPosedService extends Service {
         logger.i("Components initialized");
     }
 
-    // ═════════════════════════════════════════════════════════════
+    // ═════════════════════════════════════════════════════════════════
     // LOCAL STAGING
-    // ═════════════════════════════════════════════════════════════
+    // ═════════════════════════════════════════════════════════════════
 
     private boolean stageDexLocally() {
         try {
@@ -779,9 +830,9 @@ public class ShizuPosedService extends Service {
         } catch (Throwable t) { return null; }
     }
 
-    // ═════════════════════════════════════════════════════════════
+    // ═════════════════════════════════════════════════════════════════
     // DEX DEPLOYMENT
-    // ═════════════════════════════════════════════════════════════
+    // ═════════════════════════════════════════════════════════════════
 
     private boolean deployDexToShellDir() {
         if (!shizukuHelper.isAuthorized()) { logger.w("Cannot deploy dex: Shizuku not authorized"); return false; }
@@ -813,9 +864,9 @@ public class ShizuPosedService extends Service {
         } catch (Exception e) { logger.e("deployDexToShellDir error: " + e.getMessage()); return false; }
     }
 
-    // ═════════════════════════════════════════════════════════════
+    // ═════════════════════════════════════════════════════════════════
     // NATIVE LIBRARY DEPLOYMENT
-    // ═════════════════════════════════════════════════════════════
+    // ═════════════════════════════════════════════════════════════════
 
     public void undeploySyskuLibIfGateAbsent() {
         if (!shizukuHelper.isAuthorized()) return;
@@ -903,9 +954,9 @@ public class ShizuPosedService extends Service {
         return true;
     }
 
-    // ═════════════════════════════════════════════════════════════
+    // ═════════════════════════════════════════════════════════════════
     // PAYLOAD READINESS
-    // ═════════════════════════════════════════════════════════════
+    // ═════════════════════════════════════════════════════════════════
 
     public boolean ensureDexReady() {
         try {
@@ -948,20 +999,10 @@ public class ShizuPosedService extends Service {
         return ok;
     }
 
-    /**
-     * Check whether all required native libs are present and hash-matched on the shell side.
-     *
-     * libsysku.so is EXCLUDED from this check when Sysku is disabled (gate absent).
-     * Previously, the deploy step would skip pushing libsysku.so but leave a zero-byte (or absent)
-     * file on the shell side. The hash check then compared APK hash (e2a2f27b) against the empty
-     * file hash (e3b0c442 = SHA256 of zero bytes), triggering a full redeploy on every scan cycle.
-     * Fix: skip libsysku.so from the check when it is not expected on shell side.
-     */
     private boolean nativeLibsPresentOnShell() {
         String base = resolveShellBaseDir();
         String libsDir = shellPath(base, SUB_DIR_LIBS);
 
-        // Determine whether sysku is expected on shell side
         boolean syskuExpected = false;
         try { syskuExpected = SyskuController.readSyskuStateEnabled(base); }
         catch (Throwable t) { logger.d("nativeLibsPresentOnShell: sysku state check failed, assuming disabled"); }
@@ -973,7 +1014,6 @@ public class ShizuPosedService extends Service {
             LIB_SHIZUPOSED,
             LIB_AMIRU,
             LIB_CALLSITE,
-            // LIB_SYSKU handled separately below
         };
 
         try {
@@ -991,7 +1031,6 @@ public class ShizuPosedService extends Service {
                 }
             }
 
-            // libsysku.so: only check when sysku is expected on shell side
             if (syskuExpected) {
                 File apkSysku = new File(getApplicationInfo().nativeLibraryDir, LIB_SYSKU);
                 if (apkSysku.exists()) {
@@ -1006,7 +1045,6 @@ public class ShizuPosedService extends Service {
                     }
                 }
             } else {
-                // sysku disabled: not expected on shell, skip the hash check entirely
                 logger.d("nativeLibsPresentOnShell: libsysku.so check skipped (Sysku disabled)");
             }
 
@@ -1043,9 +1081,9 @@ public class ShizuPosedService extends Service {
         return sb.toString();
     }
 
-    // ═════════════════════════════════════════════════════════════
+    // ═════════════════════════════════════════════════════════════════
     // MODULE PUSH
-    // ═════════════════════════════════════════════════════════════
+    // ═════════════════════════════════════════════════════════════════
 
     private boolean pushModulesToShellDir(List<ModuleInfo> modules) {
         if (!shizukuHelper.isAuthorized()) return false;
@@ -1102,9 +1140,9 @@ public class ShizuPosedService extends Service {
         }
     }
 
-    // ═════════════════════════════════════════════════════════════
+    // ═════════════════════════════════════════════════════════════════
     // SERVICE STARTUP
-    // ═════════════════════════════════════════════════════════════
+    // ═════════════════════════════════════════════════════════════════
 
     private void startServiceInternal() {
         if (!isRunning.compareAndSet(false, true)) return;
@@ -1399,6 +1437,14 @@ public class ShizuPosedService extends Service {
         if (!ensurePayloadReady()) { if (logger != null) logger.w("injectProcessViaRoot: payload not ready for " + packageName); return; }
         final String base = resolveShellBaseDir();
         final String soPath = base + "/libs/libshizuposed.so";
+
+        // Write the handoff file before injecting so the payload (which runs
+        // inside the target's already-running process and has no JVM -D flags)
+        // knows which base dir the manager used. Must complete before
+        // RootInjector.inject() is called — both happen on launchExecutor so
+        // the ordering is guaranteed.
+        writeHandoffFile(base);
+
         if (logger != null) logger.i("injectProcessViaRoot: injecting " + packageName + " (pid=" + pid + ", uid=" + uid + ") via ptrace root path");
         launchExecutor.execute(() -> {
             try {
@@ -1455,9 +1501,9 @@ public class ShizuPosedService extends Service {
         return "com.shizuposed.manager.status";
     }
 
-    // ═════════════════════════════════════════════════════════════
+    // ═════════════════════════════════════════════════════════════════
     // ACCESSORS
-    // ═════════════════════════════════════════════════════════════
+    // ═════════════════════════════════════════════════════════════════
 
     public boolean isRunning() { return isRunning.get(); }
     public boolean isXposedHookStarted() { return xposedHookStarted.get(); }
