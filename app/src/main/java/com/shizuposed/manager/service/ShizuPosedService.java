@@ -287,7 +287,7 @@ public class ShizuPosedService extends Service {
             String script = "printf '%s' '" + safeBase + "' > " + HANDOFF_FILE
                 + " && chmod 644 " + HANDOFF_FILE;
             String[] cmd = {"su", "-c", script};
-            Process p = Runtime.getRuntime().exec(cmd);
+            java.lang.Process p = Runtime.getRuntime().exec(cmd);
             int exit = p.waitFor();
             if (exit == 0) {
                 if (logger != null) {
