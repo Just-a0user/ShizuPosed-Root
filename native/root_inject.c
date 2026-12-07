@@ -195,12 +195,36 @@ static uint64_t remote_call(pid_t pid, uint64_t func,
 
     ptrace(PTRACE_CONT, pid, NULL, NULL);
     int status;
-    waitpid(pid, &status, 0);
+
+    /* Drain non-fatal signals until we get the SIGTRAP from brk #0,
+     * or the process dies, or we hit the retry limit.
+     * Without this loop, an unrelated SIGSTOP/SIGCHLD stops the wait
+     * before dlopen executes and x[0] still holds the input arg. */
+    int tries = 0;
+    for (;;) {
+        waitpid(pid, &status, 0);
+        if (!WIFSTOPPED(status)) break;          /* process died — bail */
+        int sig = WSTOPSIG(status);
+        if (sig == SIGTRAP) break;               /* our brk #0 landed */
+        /* Forward non-fatal signal and keep waiting (max 32 iterations) */
+        fprintf(stderr, "[dbg] remote_call: unexpected stop sig=%d (try %d)\n",
+                sig, tries);
+        if (++tries > 32) break;
+        ptrace(PTRACE_CONT, pid, NULL, (void*)(intptr_t)sig);
+    }
 
     /* Restore exec page before anything else */
     write_mem(pid, exec_trap, &saved_trap_word, 8);
 
     if (!WIFSTOPPED(status)) {
+        fprintf(stderr, "[err] remote_call: process died (status=0x%x)\n", status);
+        set_regs(pid, &saved);
+        return (uint64_t)-1;
+    }
+    if (WSTOPSIG(status) != SIGTRAP) {
+        fprintf(stderr, "[err] remote_call: stopped on sig=%d, not SIGTRAP"
+                " — PC redirect likely blocked (SELinux/RKP?)\n",
+                WSTOPSIG(status));
         set_regs(pid, &saved);
         return (uint64_t)-1;
     }
