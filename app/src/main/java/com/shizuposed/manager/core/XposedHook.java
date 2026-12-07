@@ -1367,7 +1367,9 @@ public class XposedHook {
     private static boolean isSystemPackage(String pkg) {
         return pkg.startsWith("android.")
             || pkg.startsWith("com.android.")
-            || pkg.startsWith("com.google.android.");
+            || pkg.startsWith("com.google.android.")
+            || pkg.startsWith("com.samsung.")
+            || pkg.startsWith("com.sec.");
     }
 
     // ═════════════════════════════════════════════════════════════════

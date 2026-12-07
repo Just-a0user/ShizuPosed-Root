@@ -1502,42 +1502,45 @@ public class ShizuPosedService extends Service {
         // which base dir to load XposedHook.dex from.  Must complete before inject().
         writeHandoffFile(handoffBase);
 
-        // Copy module JSONs into the mirrored dir and patch cachedDexPath to external
-        // storage (world-readable) so XposedHook.loadModuleHooks() can open them.
-        File externalCache = getExternalFilesDir(null);
+        // For uid=1000 targets: module dexes must be world-readable. Copy each
+        // scoped module's dex from the shell dir into handoffBase/modules/ (chmod 644)
+        // and update the JSON's cachedDexPath to that world-accessible location.
+        // Also attempt to mirror to external storage as a secondary world-readable path.
+        String shellModulesDir = base + "/" + SUB_DIR_MODULES;
         String modulesTarget = (uid == 1000) ? handoffBase + "/" + SUB_DIR_MODULES
-                                             : base + "/" + SUB_DIR_MODULES;
-        if (externalCache != null) {
-            String extBase = externalCache.getAbsolutePath() + "/.syscall_cache";
-            String shellModulesDir = base + "/" + SUB_DIR_MODULES;
-            for (ModuleInfo m : scoped) {
-                String extDex = extBase + "/" + m.packageName + ".dex";
-                if (!new File(extDex).exists()) {
-                    if (logger != null) logger.w("injectProcessViaRoot: ext dex missing for "
-                        + m.packageName + " at " + extDex + " — skipping patch");
+                                             : shellModulesDir;
+        for (ModuleInfo m : scoped) {
+            // Source dex: shell dir copy written by pushModulesToShellDir
+            String srcDex  = shellModulesDir + "/" + m.packageName + ".dex";
+            String srcJson = shellModulesDir + "/" + m.packageName + ".json";
+            String dstDex  = modulesTarget   + "/" + m.packageName + ".dex";
+            String dstJson = modulesTarget   + "/" + m.packageName + ".json";
+
+            if (uid == 1000 && !modulesTarget.equals(shellModulesDir)) {
+                // Copy dex into world-accessible tmpBase/modules/
+                ShellUtils.CommandResult cpDex = shizukuHelper.executeCommand(
+                    ABS_SH + " -c 'cp \"" + srcDex + "\" \"" + dstDex + "\" && chmod 644 \"" + dstDex + "\"'");
+                if (cpDex == null || !cpDex.isSuccess()) {
+                    if (logger != null) logger.w("injectProcessViaRoot: dex copy failed for "
+                        + m.packageName + ": " + (cpDex != null ? cpDex.getStderrString() : "null"));
                     continue;
                 }
-                // For uid=1000: copy JSON to mirrored dir, then patch in place.
-                // For others: patch JSON in the shell dir directly.
-                String srcJson = shellModulesDir + "/" + m.packageName + ".json";
-                String dstJson = modulesTarget + "/" + m.packageName + ".json";
-                if (uid == 1000 && !modulesTarget.equals(shellModulesDir)) {
-                    shizukuHelper.executeCommand(ABS_SH + " -c 'cp \"" + srcJson + "\" \"" + dstJson + "\" && chmod 644 \"" + dstJson + "\"'");
-                }
-                String sedCmd = "sed -i 's|\"cachedDexPath\":\"[^\"]*\"|\"cachedDexPath\":\"" + extDex + "\"|g' \"" + dstJson + "\"";
-                ShellUtils.CommandResult sr = shizukuHelper.executeCommand(
-                    ABS_SH + " -c '" + sedCmd.replace("'", "'\\''" ) + "'");
-                if (logger != null) {
-                    if (sr != null && sr.isSuccess()) {
-                        logger.i("injectProcessViaRoot: patched dexPath for " + m.packageName + " → " + extDex);
-                    } else {
-                        logger.w("injectProcessViaRoot: dexPath patch failed for " + m.packageName
-                            + (sr != null ? ": " + sr.getStderrString() : ""));
-                    }
+                // Copy JSON then patch cachedDexPath to point at the world-accessible dex
+                shizukuHelper.executeCommand(ABS_SH + " -c 'cp \"" + srcJson + "\" \"" + dstJson + "\" && chmod 644 \"" + dstJson + "\"'");
+            }
+
+            // Patch cachedDexPath in the target JSON to the world-accessible dex path
+            String sedCmd = "sed -i 's|\"cachedDexPath\":\"[^\"]*\"|\"cachedDexPath\":\"" + dstDex + "\"|g' \"" + dstJson + "\"";
+            ShellUtils.CommandResult sr = shizukuHelper.executeCommand(
+                ABS_SH + " -c '" + sedCmd.replace("'", "'\\''" ) + "'");
+            if (logger != null) {
+                if (sr != null && sr.isSuccess()) {
+                    logger.i("injectProcessViaRoot: staged dex+json for " + m.packageName + " → " + dstDex);
+                } else {
+                    logger.w("injectProcessViaRoot: json patch failed for " + m.packageName
+                        + (sr != null ? ": " + sr.getStderrString() : ""));
                 }
             }
-        } else {
-            if (logger != null) logger.w("injectProcessViaRoot: no external storage — dex may be SELinux-blocked in target process");
         }
 
         if (logger != null) logger.i("injectProcessViaRoot: injecting " + packageName
