@@ -4,17 +4,33 @@ import android.content.Context;
 import android.util.Log;
 
 import java.io.BufferedReader;
-import java.io.DataOutputStream;
+import java.io.File;
 import java.io.InputStreamReader;
 import java.util.ArrayList;
 import java.util.List;
 
 public class ShellUtils {
     private static final String TAG = "ShellUtils";
-    
+
+    private static final String[] SU_CANDIDATES = {
+        "/data/adb/ksu/bin/su",
+        "/data/adb/magisk/su",
+        "/system/xbin/su",
+        "/system/bin/su",
+    };
+
+    /** Returns the first executable su binary, or "su" as a last-ditch fallback. */
+    public static String resolveSuBinary() {
+        for (String path : SU_CANDIDATES) {
+            if (new File(path).canExecute()) return path;
+        }
+        return "su";
+    }
+
     public static boolean isRootAvailable() {
         try {
-            Process process = Runtime.getRuntime().exec("su -c id");
+            Process process = Runtime.getRuntime().exec(
+                new String[]{resolveSuBinary(), "-c", "id"});
             BufferedReader reader = new BufferedReader(new InputStreamReader(process.getInputStream()));
             String output = reader.readLine();
             process.waitFor();
@@ -35,25 +51,23 @@ public class ShellUtils {
     
     public static CommandResult executeCommand(String[] commands, boolean useRoot) {
         CommandResult result = new CommandResult();
-        
+
         try {
-            ProcessBuilder processBuilder = new ProcessBuilder(commands);
+            ProcessBuilder processBuilder;
             if (useRoot) {
-                processBuilder.command("su");
-            }
-            
-            Process process = processBuilder.start();
-            
-            // Write commands if using root
-            if (useRoot && commands.length > 1) {
-                DataOutputStream outputStream = new DataOutputStream(process.getOutputStream());
-                for (String cmd : commands) {
-                    outputStream.writeBytes(cmd + "\n");
+                // Build: su -c 'cmd arg1 arg2...'
+                // Join the command array into a single shell string so su -c works correctly.
+                StringBuilder sb = new StringBuilder();
+                for (int i = 0; i < commands.length; i++) {
+                    if (i > 0) sb.append(' ');
+                    sb.append(commands[i].replace("'", "'\\''"));
                 }
-                outputStream.writeBytes("exit\n");
-                outputStream.flush();
-                outputStream.close();
+                processBuilder = new ProcessBuilder(resolveSuBinary(), "-c", sb.toString());
+            } else {
+                processBuilder = new ProcessBuilder(commands);
             }
+
+            Process process = processBuilder.start();
             
             // Read output
             BufferedReader reader = new BufferedReader(new InputStreamReader(process.getInputStream()));

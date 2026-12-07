@@ -238,7 +238,14 @@ static void *xposed_init_thread(void *unused) {
         char dex_path[512];
         char opt_dir[512];
         snprintf(dex_path, sizeof(dex_path), "%s/XposedHook.dex", shell_base);
-        snprintf(opt_dir,  sizeof(opt_dir),  "%s/libs",           shell_base);
+        /* opt_dir must be writable by the target process.  shell_base/libs is
+         * owned by uid=2000 (shell) — platform_app SELinux domain (uid=1000)
+         * cannot write odex files there.  /data/local/tmp is world-writable and
+         * allows the ART optimizer to succeed.  Pass NULL on API 26+ (ART picks
+         * its own private dir); we use /data/local/tmp as a safe fallback for
+         * older runtimes.  Failure to optimize is non-fatal — ART falls back to
+         * interpreted mode — but a denied write causes a hard ClassLoader throw. */
+        snprintf(opt_dir,  sizeof(opt_dir),  "/data/local/tmp");
 
         ALOGI("xposed_init: loading dex from %s", dex_path);
 
