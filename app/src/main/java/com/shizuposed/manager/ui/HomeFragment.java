@@ -315,12 +315,28 @@ public class HomeFragment extends Fragment {
         String injectBin;
     }
 
+    /** Resolve the absolute su binary path, trying KernelSU first. */
+    private static String resolveSuBinaryForProbe() {
+        final String[] CANDIDATES = {
+            "/data/adb/ksu/bin/su",
+            "/data/adb/magisk/su",
+            "/system/xbin/su",
+            "/system/bin/su",
+        };
+        for (String path : CANDIDATES) {
+            if (new File(path).canExecute()) return path;
+        }
+        return "su"; // fallback — will likely fail in Shizuku context
+    }
+
     private RootProbeResult probeRoot() {
         RootProbeResult r = new RootProbeResult();
         try {
-            // Try running 'id' as root via su
+            // Try running 'id' as root via su — use absolute path so this works
+            // when invoked from Shizuku context (uid=2000, 'su' not on PATH).
+            String suBin = resolveSuBinaryForProbe();
             Process p = Runtime.getRuntime().exec(
-                new String[]{"su", "-c", "id && cat /proc/self/status | grep CapEff && cat /proc/self/attr/current 2>/dev/null"});
+                new String[]{suBin, "-c", "id && cat /proc/self/status | grep CapEff && cat /proc/self/attr/current 2>/dev/null"});
             p.waitFor();
             BufferedReader br = new BufferedReader(
                 new java.io.InputStreamReader(p.getInputStream()));
@@ -388,16 +404,15 @@ public class HomeFragment extends Fragment {
             r.selinux = "—";
         }
 
-        // Check root_inject binary in assets cache
+        // Check root_inject binary — RootInjector stages it to .ri_cache/root_inject
         try {
-            File bin = new File(requireContext().getFilesDir(), "root_inject");
-            if (!bin.exists()) {
-                // Check assets dir
-                File assetsBin = new File(requireContext().getApplicationInfo().nativeLibraryDir
-                    .replace("lib", "assets"), "root_inject");
-                bin = assetsBin;
+            File bin = new File(requireContext().getFilesDir(), ".ri_cache/root_inject");
+            if (bin.exists()) {
+                r.injectBin = "Found (" + bin.getAbsolutePath() + ")"
+                    + (bin.canExecute() ? " +x" : " no-exec");
+            } else {
+                r.injectBin = "Not extracted";
             }
-            r.injectBin = bin.exists() ? "Found (" + bin.getAbsolutePath() + ")" : "Not extracted";
         } catch (Exception e) {
             r.injectBin = "—";
         }
