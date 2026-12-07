@@ -196,7 +196,17 @@ public final class RootInjector {
             return null;
         }
 
-        boolean needsWrite = !binary.exists() || binary.length() != assetSize;
+        /* Re-stage when absent, size changed, or APK is newer than cached binary.
+         * Size alone misses same-size rebuilds (e.g. code change lands in padding). */
+        long apkMtime = 0L;
+        try {
+            apkMtime = context.getPackageManager()
+                .getPackageInfo(context.getPackageName(), 0)
+                .lastUpdateTime;
+        } catch (Exception ignored) {}
+        boolean needsWrite = !binary.exists()
+                || binary.length() != assetSize
+                || (apkMtime > 0 && binary.lastModified() < apkMtime);
 
         if (needsWrite) {
             try (InputStream in = context.getAssets().open(ASSET_NAME);
