@@ -349,11 +349,12 @@ static void *xposed_init_thread(void *unused) {
     (*env)->SetObjectArrayElement(env, jargs, 1, jpid);
     (*env)->DeleteLocalRef(env, jpid);
 
-    /* Pass the real target uid so XposedHook enters bootstrap mode for
-     * uid=1000 system processes (Dressroom, SystemUI). uid=0 forces
-     * post-app mode which misses the already-running Application. */
+    /* Pass uid=0 so XposedHook enters post-application mode (useBootstrap=false).
+     * We are injecting into an already-running process — the Application already
+     * exists. Bootstrap mode tries to re-bind Application which does nothing on a
+     * live process. Post-app mode calls currentApplication() and hooks live classes. */
     char uid_str[32];
-    snprintf(uid_str, sizeof(uid_str), "%d", (int) getuid());
+    snprintf(uid_str, sizeof(uid_str), "%s", "0");
     jstring juid = (*env)->NewStringUTF(env, uid_str);
     (*env)->SetObjectArrayElement(env, jargs, 2, juid);
     (*env)->DeleteLocalRef(env, juid);

@@ -324,9 +324,16 @@ public class XposedHook {
 
         String szpPath = libDir + "/" + LIB_SHIZUPOSED;
         try {
-            System.load(szpPath);
-            shizuposedLoaded = true;
-            log("Loaded " + LIB_SHIZUPOSED + " from " + szpPath);
+            // Skip if already loaded via ptrace injection — NativeBridge.isAvailable()
+            // returns true only after JNI_OnLoad has run and registered native methods.
+            if (NativeBridge.isAvailable()) {
+                shizuposedLoaded = true;
+                log(LIB_SHIZUPOSED + " already loaded via ptrace injection — skipping System.load()");
+            } else {
+                System.load(szpPath);
+                shizuposedLoaded = true;
+                log("Loaded " + LIB_SHIZUPOSED + " from " + szpPath);
+            }
         } catch (Throwable t) {
             shizuposedLoaded = false;
             log(LIB_SHIZUPOSED + " not loaded: " + t.getMessage());
@@ -1538,7 +1545,10 @@ public class XposedHook {
         File f = new File(dexPath);
         if (!f.exists()) return null;
         try (ZipFile zip = new ZipFile(f)) {
+            // Legacy path: assets/xposed_init
             ZipEntry entry = zip.getEntry("assets/xposed_init");
+            // libxposed API >= 100 path: META-INF/xposed/java_init.list
+            if (entry == null) entry = zip.getEntry("META-INF/xposed/java_init.list");
             if (entry == null) return null;
             try (InputStream is = zip.getInputStream(entry);
                  BufferedReader r = new BufferedReader(new InputStreamReader(is))) {
@@ -1600,7 +1610,11 @@ public class XposedHook {
             pkg + ".XposedModule",
             pkg + ".Module",
             pkg + ".Main",
-            pkg + ".XposedInit"
+            pkg + ".XposedInit",
+            pkg + ".XposedHook",
+            pkg + ".ModuleMain",
+            pkg + ".Xposed",
+            pkg + "Module"
         };
         for (String c : candidates) {
             try {

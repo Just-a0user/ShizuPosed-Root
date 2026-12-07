@@ -71,6 +71,25 @@ jobs:
       - name: Make root_inject executable in assets
         run: chmod +x app/src/main/assets/root_inject
 
+      - name: Find NDK and compile libshizuposed.so from source
+        run: |
+          NDK_ROOT="${ANDROID_NDK_ROOT:-}"
+          if [ -z "$NDK_ROOT" ]; then
+            NDK_ROOT="$(ls -d /usr/local/lib/android/sdk/ndk/* 2>/dev/null | sort -V | tail -1)"
+          fi
+          if [ -z "$NDK_ROOT" ]; then
+            NDK_ROOT="$(ls -d $HOME/android-sdk/ndk/* 2>/dev/null | sort -V | tail -1)"
+          fi
+          CC="$NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android29-clang"
+          echo "Compiling libshizuposed.so with $CC"
+          $CC -shared -fPIC -O2 \
+            -o app/src/main/jniLibs/arm64-v8a/libshizuposed.so \
+            native/libshizuposed.c \
+            -landroid -llog
+          echo "Symbols in compiled libshizuposed.so:"
+          nm -D app/src/main/jniLibs/arm64-v8a/libshizuposed.so | grep -E "xposed_init|JNI_OnLoad"
+          ls -lh app/src/main/jniLibs/arm64-v8a/libshizuposed.so
+
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v3
 
